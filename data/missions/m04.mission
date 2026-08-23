@@ -1,0 +1,111 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M04 "The Union Man"  (hand-authored, Director's Cut doc 05)
+#
+# Local 617's meeting hall.  DEACON - the informant - walks in wearing a body
+# wire and sits at the table where Roan pays out the month's split.  The wire is
+# mobile: it only carries while SPARROW stays close enough to relay it, so the
+# op is a leash - near enough to hear the payoff, far enough not to be the
+# stranger nobody invited.  Record the payoff, catch Roan's voice on the office
+# phone if you can, and get everyone out on their own feet.
+# =============================================================================
+
+MISSION_ID:  M04_UNION_HALL
+TITLE:       The Union Man
+MAP:         m04_union_hall
+TILESET:     office_a
+MOD:         bw_tension_01
+TIME_LIMIT:  780            # 13:00 - the meet runs late and moves once
+TAPE_SECONDS: 300           # 5:00 - two channels, one pair of ears
+SEED:        0x04D3
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_meeting:  rect 1 1 12 8    flags LIT OFFICE       # the payoff table
+  room_office:   rect 14 1 12 5   flags LIT HAS_PHONE    # Roan's phone upstairs
+  room_boiler:   rect 14 7 12 3   flags LIT
+  room_corridor: rect 1 10 25 3   flags LIT
+  room_entrance: rect 1 14 25 4   flags LIT
+
+# --- Actors -----------------------------------------------------------------
+# DEACON holds the table wearing the wire (a calm civilian - he does not wander
+# off it); Roan hands the envelope; two hall men walk their rounds.
+ACTORS:
+  - rookie_agent     at 3,15    dir N
+  - civilian_deacon  at 7,4                                    # the body wire
+  - suspect_roan     at 9,4     state IDLE   vision 4 arc NARROW
+  - guard_hall       route patrol_hall     vision 5 arc WIDE   hearing 3
+  - guard_boiler     route patrol_boiler   vision 5 arc WIDE   hearing 3
+  - civilian_member  route wander_entrance vision 3 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_hall:     loop      2,11   23,11  23,12  2,12
+  patrol_boiler:   loop      15,8   24,8   24,9   15,9
+  wander_entrance: pingpong  2,15   23,15
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - RECORD   payoff_tape      required     # the payoff on DEACON's wire (ACT)
+  - EXTRACT  rookie_agent     required
+  - PHOTO    suspect_roan     optional     # the envelope changing hands
+  - RECORD   roan_voice       optional     # Roan on the office phone (hidden)
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - payoff_tape     type BUG_RECORDING  room room_meeting
+                    legal 180  reliability 170  risk 70
+                    tags CORRUPTION FINANCIAL     locked   # on the body wire
+  - envelope_photo  type PHOTO          room room_meeting
+                    legal 150  reliability 200  risk 90
+                    tags CORRUPTION FINANCIAL
+  - roan_voice      type BUG_RECORDING  room room_office
+                    legal 160  reliability 180  risk 50
+                    tags CORRUPTION               locked   # on the phone TAP
+
+# --- Wire console -----------------------------------------------------------
+# CH-1 is DEACON's body wire (mobile - relay strength shows as R, not Q); CH-2
+# is a tap on the office phone.  The payoff and the phone call happen minutes
+# apart, so one pair of ears can catch both - if you juggle the channels.
+# The redacted word ("CICERO") is a Bench beat, with a forgery trap ("CHICAGO").
+CHANNELS:
+  - ch_deacon  BODY  actor civilian_deacon   live
+  - ch_phone   TAP   room room_office         live
+
+WIRE:
+  - 95..115  ch_deacon quality 200 text "ROAN: YOU EARNED THE ENVELOPE. TAKE IT."
+  - 120..150 ch_deacon quality 200 elem payoff_tape text "ROAN: SAME SPLIT AS ~CICERO~. EVERY MONTH." alt "CHICAGO"
+  - 200..225 ch_phone  quality 180 elem roan_voice  text "ROAN: TELL COUNSEL IT'S HANDLED."
+
+# --- Events -----------------------------------------------------------------
+# The pat-down beat: once the payoff is on tape, a man works the room with a
+# detector.  Take DEACON's wire dark (press D) until the sweep passes, or it is
+# found - burned, and the room turns.  This is "the wire can be found" (doc 05).
+EVENTS:
+  - at 60s:                           radio "DEACON's inside, wired. Stay close or you'll lose him."
+  - at 155s:                          sweep room_meeting 30
+  - at 195s:                          radio "Roan's on the office phone. Switch channels for his voice."
+  - if alarm > 60:                    radio "The floor's turning. Get DEACON out - now."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? DEACON's already inside."
+  photo_done:   "Got the envelope. Hand to hand, on film."
+  win_clean:    "Payoff's on tape and DEACON walked out clean. That's a count."
+  win_messy:    "We got the tape - but the room made him. He won't wear a wire again."
+  fail_dead:    "Agent down. And DEACON's still in there. God."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 150 obedience 160 instinct 160 stealth 150 search 140 street_sense 140 trust 165
+  civ_harm_threshold:  1
+  intended_route:      "entrance -> corridor -> meeting floor (relay DEACON, record the payoff) -> office phone (Roan's voice) -> X"
+  par_time:            360s
+
+END
