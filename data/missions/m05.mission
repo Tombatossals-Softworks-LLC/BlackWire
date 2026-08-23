@@ -1,0 +1,125 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M05 "The Kedzie Exchange"  (hand-authored, Director's Cut doc 05)
+#
+# A currency exchange on Kedzie, after hours.  The summit: cops, crew, ward and
+# union at one table, splitting the month.  Four bugs are already live - table,
+# office, alley, counter - and one pair of ears to work them; 4:00 of tape and a
+# meeting that moves rooms.  This is the wire-mastery exam.  Mid-meet, they sweep
+# the table for bugs - and the allocation, your best line, is on that very
+# channel.  Take it dark and lose the line, or ride it out and lose the bug.
+# The floor is quiet on purpose.  The war is for your attention.
+# =============================================================================
+
+MISSION_ID:  M05_KEDZIE_EXCHANGE
+TITLE:       The Kedzie Exchange
+MAP:         m05_kedzie
+TILESET:     industrial_a
+MOD:         bw_tension_01
+TIME_LIMIT:  720            # 12:00 - a long, patient summit
+TAPE_SECONDS: 240           # 4:00 - four channels, one reel
+SEED:        0x05E9
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_table:  rect 1 1 11 7    flags LIT OFFICE       # the summit table
+  room_office: rect 15 1 11 7   flags LIT HAS_PHONE    # back office, cash drawer
+  room_alley:  rect 1 9 25 2    flags LIT
+  room_lobby:  rect 1 12 11 5   flags LIT
+  room_lot:    rect 13 12 13 5  flags LIT              # plate the cars
+
+# --- Actors -----------------------------------------------------------------
+# The floor threat is deliberately light - two guards on slow rounds.  The
+# principals sit; the whole difficulty is the four channels.
+ACTORS:
+  - rookie_agent     at 3,14    dir N
+  - suspect_boss     at 7,3     state IDLE   vision 4 arc NARROW
+  - suspect_muran    at 22,3    state IDLE   vision 4 arc NARROW
+  - guard_floor      route patrol_alley   vision 5 arc WIDE   hearing 3
+  - guard_lot        route patrol_lot     vision 4 arc WIDE   hearing 2
+  - civilian_teller  route wander_lobby   vision 3 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_alley:  loop      2,9    24,9   24,10  2,10
+  patrol_lot:    loop      14,13  24,13  24,15  14,15
+  wander_lobby:  pingpong  2,13   10,13
+
+# --- Objectives -------------------------------------------------------------
+# The required spine is the frame (both sides at one table) and a clean exit; the
+# tape is graded - two usable elements make the counts, but none of it is a hard
+# fail (doc 05: a thin summit just makes the case hurt).
+OBJECTIVES:
+  - PHOTO    suspect_boss     required     # both-sides-in-one-frame (the WHO)
+  - EXTRACT  rookie_agent     required
+  - RECORD   allocation_tape  optional     # the split - the spine of counts 2-4
+  - RECORD   office_cut       optional     # Muran's skim, on the office bug
+  - RECORD   alley_seal       optional     # the sign-off, on the alley bug
+  - PHOTO    suspect_muran    optional     # Muran at the cash drawer (hidden)
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - allocation_tape type BUG_RECORDING  room room_table
+                    legal 190  reliability 180  risk 80
+                    tags CORRUPTION FINANCIAL     locked
+  - office_cut      type BUG_RECORDING  room room_office
+                    legal 150  reliability 170  risk 60
+                    tags CORRUPTION FINANCIAL     locked
+  - alley_seal      type BUG_RECORDING  room room_alley
+                    legal 140  reliability 160  risk 50
+                    tags CORRUPTION               locked
+  - table_photo     type PHOTO          room room_table
+                    legal 170  reliability 200  risk 90
+                    tags CORRUPTION
+  - muran_theft     type PHOTO          room room_office
+                    legal 130  reliability 180  risk 100
+                    tags CORRUPTION
+
+# --- Wire console -----------------------------------------------------------
+# Four live bugs.  The meeting moves: arrivals on the counter, the split at the
+# table, Muran's skim in the office, the sign-off in the alley.  The redacted
+# word ("KEDZIE") is a Bench beat, with a forgery trap ("KENSIE").
+CHANNELS:
+  - ch_counter BUG  room room_lobby   live
+  - ch_table   BUG  room room_table   live
+  - ch_office  BUG  room room_office  live
+  - ch_alley   BUG  room room_alley   live
+
+WIRE:
+  - 40..55   ch_counter quality 200 text "TELLER: EVERYONE'S IN. LOCK THE FRONT."
+  - 120..160 ch_table   quality 150 elem allocation_tape text "BOSS: THE ~KEDZIE~ SPLIT. FOUR WAYS." alt "KENSIE"
+  - 175..195 ch_office  quality 200 elem office_cut text "MURAN: MY CUT'S OFF THE TOP. ALWAYS."
+  - 205..225 ch_alley   quality 200 elem alley_seal text "BOSS: TELL COUNSEL IT'S ALLOCATED."
+
+# --- Events -----------------------------------------------------------------
+# The RF sweep (doc 05 twist): mid-meet they sweep the table - the very channel
+# carrying the allocation.  Its warning gives you seconds to press D and go dark
+# on CH-2, or ride it out and lose the bug (and take the heat).
+EVENTS:
+  - at 40s:                           radio "Four channels, one pair of ears. Work them."
+  - at 116s:                          sweep room_table 52
+  - at 118s:                          radio "They're sweeping the table - and that's your best line."
+  - if alarm > 60:                    radio "Floor's tightening. Don't give them a second reason."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? Four bugs live. Ride the channels."
+  photo_done:   "Got the table. Both sides, one frame."
+  win_clean:    "Table's on film and the split's on tape. That's the spine of the case."
+  win_messy:    "We got the frame - but the tape's thin. The counts will feel it."
+  fail_dead:    "Agent down at the exchange. Pull the plug."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 150 obedience 160 instinct 160 stealth 150 search 150 street_sense 150 trust 170
+  civ_harm_threshold:  1
+  intended_route:      "lobby -> alley -> table (frame the summit) -> juggle 4 channels, go dark for the sweep -> office (Muran) -> X"
+  par_time:            420s
+
+END

@@ -1,0 +1,126 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M02 "The Social Club"  (hand-authored, Director's Cut doc 05)
+#
+# Taylor Street social club, a week after Cermak.  Angelo Scafidi - "Mr.
+# Fixtures" - meets the ward's bagman in the back room to settle the count.
+# Photograph the handshake, put a wire on the back room and get the deal on
+# tape, and slip out through the cellar - without being the reason the card
+# game and the birthday party end.  A cop is at the bar, off duty.  He is not
+# supposed to be here either.
+# =============================================================================
+
+MISSION_ID:  M02_SOCIAL_CLUB
+TITLE:       The Social Club
+MAP:         m02_social_club
+TILESET:     industrial_a
+MOD:         bw_tension_01
+TIME_LIMIT:  840            # 14:00 - a patient, crowded op
+TAPE_SECONDS: 300           # 5:00 of tape; the meet is short but late
+SEED:        0x02C1
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_street:   rect 1 1 5 8    flags LIT
+  room_cardroom: rect 7 1 10 8   flags LIT
+  room_backroom: rect 18 1 9 7   flags LIT OFFICE HAS_PHONE
+  room_bar:      rect 7 10 20 5  flags LIT
+  room_cellar:   rect 1 16 26 3  flags LIT
+
+# --- Actors -----------------------------------------------------------------
+# The subjects sit; the muscle patrols; the room is full of people who all
+# know each other, and one who doesn't (the agent).
+ACTORS:
+  - rookie_agent     at 2,7     dir N
+  - suspect_scafidi  at 22,4    state IDLE   vision 4 arc NARROW
+  - suspect_muran    at 18,12   state IDLE   vision 3 arc NARROW
+  - civilian_bagman  at 23,4    vision 2 arc NARROW
+  - guard_door       route patrol_floor   vision 5 arc WIDE   hearing 3
+  - guard_back       route patrol_bar     vision 5 arc WIDE   hearing 3
+  - civilian_card1   at 9,3     vision 3 arc WIDE
+  - civilian_card2   at 14,3    vision 3 arc WIDE
+  - civilian_cook    route wander_bar     vision 3 arc WIDE
+  - civilian_party   route wander_floor   vision 3 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_floor: loop      8,2   15,2   15,7   8,7
+  patrol_bar:   loop      9,11  24,11  24,13  9,13
+  wander_bar:   pingpong  9,13  24,13
+  wander_floor: pingpong  8,7   15,7
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - PLANT_BUG  room_backroom      required     # the wire on the meeting
+  - PHOTO      suspect_scafidi    required     # the handshake: WHO + WHO
+  - RECORD     audio_deal         required     # the deal, on tape
+  - EXTRACT    rookie_agent       required
+  - PHOTO      suspect_muran      optional     # the cop at the table (HOT)
+  - COLLECT    dropped_envelope   optional     # a courier's slip in the cellar
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - handshake_photo   type PHOTO         room room_backroom
+                      legal 180  reliability 200  risk 90
+                      tags CORRUPTION
+  - audio_deal        type BUG_RECORDING room room_backroom
+                      legal 170  reliability 160  risk 60
+                      tags CORRUPTION FINANCIAL      locked   # captured on the WIRE
+  - muran_photo       type PHOTO         room room_bar
+                      legal 140  reliability 180  risk 100
+                      tags CORRUPTION
+  - dropped_envelope  type CASH_LEDGER   room room_cellar   at 14,17
+                      legal 150  reliability 150  risk 80
+                      tags FINANCIAL
+
+# --- Wire console -----------------------------------------------------------
+# One channel: the back-room bug (armed by PLANT_BUG).  The deal is late and
+# short - be on the wire, recording, when the count is named.  The redacted
+# word ("ARCHER") is a Bench beat that points at a later op - and a forgery
+# trap ("ASHER" is close, and wrong).
+CHANNELS:
+  - ch_backroom  BUG  room room_backroom
+
+WIRE:
+  - 120..145 ch_backroom quality 200 text "SCAFIDI: SIT. YOU BRING THE COUNT?"
+  - 160..185 ch_backroom quality 200 text "BAGMAN: ALL OF IT. LESS THE USUAL."
+  - 200..235 ch_backroom quality 140 elem audio_deal text "SCAFIDI: ~ARCHER~ HOUSE CLEARS IT FRIDAY." alt "ASHER"
+  - 250..270 ch_backroom quality 180 text "MURAN: KEEP IT OFF THE PHONES."
+
+# --- Doors ------------------------------------------------------------------
+# The club's side door off the street is bolted.  SEARCH it to pick the lock -
+# it rattles (guards nearby may come look), then gives.  The crowd inside is
+# the cover for the noise.
+DOORS:
+  - 6 4 locked
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 90s:                           radio "Card game's loud tonight. Use it."
+  - at 240s:                          radio "That's the lieutenant at the bar. Off the books."
+  - if alarm > 60:                    radio "The room's turning. Somebody made him."
+  - if alarm > 60:                    corrupt_police_arrive after 90s
+  - if objective PLANT_BUG:           radio "Wire's on the back room. Keep them talking."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me?"
+  photo_done:   "Got the handshake. Faces and all."
+  win_clean:    "Clean exfil. Scafidi's on film and on tape."
+  win_messy:    "He's out. But that room will remember him."
+  fail_dead:    "Agent down. We're done here."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 140 obedience 170 instinct 150 stealth 130 search 140 street_sense 120 trust 160
+  civ_harm_threshold:  0          # the party is a trap for a careless player
+  intended_route:      "street shadow -> card room (crowd cover) -> back room bug+photo -> bar -> cellar -> X"
+  par_time:            360s
+
+END

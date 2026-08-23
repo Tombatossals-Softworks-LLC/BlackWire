@@ -1,0 +1,110 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M06 "Carini's Basement"  (hand-authored, Director's Cut doc 05)
+#
+# The courthouse sub-basement, after hours.  A sealed defense filing names DEACON
+# and threatens to burn him.  Carini has signed a narrow after-hours warrant to
+# photograph the court copy - but the clock on it is FOUR MINUTES.  Break into the
+# records cage, lift the filing while it's legal, and get out.  Three feet from
+# your hand in the same cage sit the 1968 land-clearance boxes - ten years of the
+# machine's paper, NOT on the warrant.  You can take them.  It's a burglary, and
+# every count it touches turns to fruit of the poisoned tree.
+# =============================================================================
+
+MISSION_ID:  M06_CARINI_BASEMENT
+TITLE:       Carini's Basement
+MAP:         m06_courthouse
+TILESET:     office_a
+MOD:         bw_tension_01
+TIME_LIMIT:  480            # 8:00 on the clock...
+WARRANT_SECONDS: 240        # ...but only 4:00 of it is legal
+TAPE_SECONDS: 120           # 2:00 - a single phone tap on the courthouse line
+SEED:        0x06F1
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_cage:     rect 1 1 11 7    flags LIT OFFICE    # the records cage (locked)
+  room_desk:     rect 15 1 11 7   flags LIT HAS_PHONE # the clerk's sign-in desk
+  room_corridor: rect 1 9 25 2    flags LIT
+  room_intake:   rect 1 12 11 5   flags LIT           # intake stairs (exit)
+  room_tunnel:   rect 13 12 13 5  flags LIT           # tunnel to the jail wing
+
+# --- Actors -----------------------------------------------------------------
+# A night bailiff on a slow round and a records clerk.  The threat is the clock,
+# not the floor.
+ACTORS:
+  - rookie_agent     at 3,14    dir N
+  - guard_bailiff    route patrol_corridor  vision 5 arc WIDE   hearing 3
+  - civilian_clerk   route wander_desk       vision 3 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_corridor: loop      2,9   24,9   24,10  2,10
+  wander_desk:     pingpong  16,4  24,4
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - COLLECT  leak_filing    required     # the court copy (legal within 4:00)
+  - EXTRACT  rookie_agent   required
+  - COLLECT  sign_ledger    optional     # who unsealed it (the sign-in ledger)
+  - RECORD   phone_evi      optional     # the courthouse line (the dead clerk)
+  - COLLECT  boxes_1968     hidden       # the 1968 boxes - never on the warrant
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - leak_filing   type DOCUMENT       room room_cage   at 10,3
+                  legal 180  reliability 190  risk 60
+                  tags CORRUPTION
+  - sign_ledger   type DOCUMENT       room room_desk   at 16,3
+                  legal 130  reliability 160  risk 40
+                  tags CORRUPTION
+  - boxes_1968    type DOCUMENT       room room_cage   at 10,5
+                  legal 160  reliability 170  risk 50
+                  tags CORRUPTION UNWARRANTED     # fruit of the poisoned tree
+  - phone_evi     type BUG_RECORDING  room room_desk
+                  legal 140  reliability 160  risk 40
+                  tags CORRUPTION                 locked
+
+# --- Wire console -----------------------------------------------------------
+# One tap on the courthouse line.  The twist rides the wire: the unsealing
+# signature belongs to a clerk who died in JANUARY (a Bench beat; trap "MARCH").
+CHANNELS:
+  - ch_tap  TAP  room room_desk  live
+
+WIRE:
+  - 60..85  ch_tap quality 180 elem phone_evi text "VOICE: HE DIED IN ~JANUARY~. WHO SIGNED?" alt "MARCH"
+
+# --- Doors ------------------------------------------------------------------
+# The records cage is gated and locked.  SEARCH it to pick the lock (noisy) -
+# then the warrant clock is already running.
+DOORS:
+  - 6 8 locked
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 20s:                           radio "Carini's warrant is live. Four minutes, then you're a burglar."
+  - at 120s:                          radio "The unsealing signature? A clerk who died in January."
+  - if alarm > 60:                    radio "Bailiff's stirring. Don't make this a break-in on tape."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? The warrant's narrow. Watch the clock."
+  photo_done:   "Got the filing. Inside the window - it's clean."
+  win_clean:    "Court copy's ours, legal and clean. DEACON stays covered."
+  win_messy:    "We got it - but past the warrant. Carini's going to eat this."
+  fail_dead:    "Agent down in the courthouse. Of all the places to be caught."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 160 obedience 170 instinct 160 stealth 160 search 160 street_sense 150 trust 170
+  civ_harm_threshold:  1
+  intended_route:      "intake -> corridor -> pick the cage -> lift the filing (legal) -> desk ledger -> X, before 4:00"
+  par_time:            210s
+
+END

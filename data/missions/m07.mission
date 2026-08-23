@@ -1,0 +1,111 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M07 "The Packinghouse"  (hand-authored, Director's Cut doc 05)
+#
+# A South Branch meatpacking plant, night shift.  DEACON's dead drop went wrong -
+# he's inside, made, held in the foreman's office "until Mr. Fixtures arrives."
+# Get him out.  Alive.  Tonight.  Pick the office, reach him, and walk him to the
+# rail dock a step behind you - and if a hunter gets to him in the open, he's
+# gone.  Scafidi is coming personally to give the order; staying on the wire for
+# his voice is the only shot at his WHO in the whole campaign - and it risks
+# everything.  The guns come out here.
+# =============================================================================
+
+MISSION_ID:  M07_PACKINGHOUSE
+TITLE:       The Packinghouse
+MAP:         m07_packinghouse
+TILESET:     industrial_a
+MOD:         bw_tension_01
+TIME_LIMIT:  600            # 10:00 - a rescue against the shift
+TAPE_SECONDS: 180           # 3:00 - two bugs, one dangerous choice
+SEED:        0x07B2
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_office:    rect 1 1 11 7    flags LIT OFFICE    # the foreman's office (DEACON)
+  room_killfloor: rect 15 1 11 7   flags LIT           # the kill floor (Scafidi)
+  room_catwalk:   rect 1 9 25 2    flags LIT
+  room_dock:      rect 1 12 11 5   flags LIT           # the rail dock (exit)
+  room_freezer:   rect 13 12 13 5  flags LIT
+
+# --- Actors -----------------------------------------------------------------
+# DEACON is the escortee - held, then led out.  The floor is hostile: armed men
+# on the catwalk, the kill floor, and the rail gate (the man at the gate is the
+# uncle - route around him).
+ACTORS:
+  - rookie_agent     at 3,14    dir N
+  - civilian_deacon  at 7,3     escort                       # the informant to save
+  - suspect_scafidi  at 20,3    state IDLE   vision 4 arc NARROW
+  - guard_floor      route patrol_catwalk  vision 5 arc WIDE   hearing 3
+  - guard_kill       route patrol_kill      vision 5 arc WIDE   hearing 3
+  - guard_gate       route patrol_freezer   vision 5 arc WIDE   hearing 3
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_catwalk:  loop      2,9    24,9   24,10  2,10
+  patrol_kill:     loop      16,2   24,2   24,6   16,6
+  patrol_freezer:  loop      14,13  24,13  24,15  14,15
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - EXTRACT  civilian_deacon  required     # the rescue: get him out alive
+  - EXTRACT  rookie_agent     required
+  - RECORD   scafidi_voice    optional     # Scafidi's order (count 5's WHO)
+  - PHOTO    suspect_scafidi  optional     # Mr. Fixtures, in the frame
+
+# --- Fail conditions --------------------------------------------------------
+# (rookie_dead / clock / key evidence are the standard set; DEACON killed in the
+#  open trips FAIL_ESCORT_LOST in the engine - a lost rescue, canon on the case.)
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - scafidi_voice type BUG_RECORDING  room room_killfloor
+                  legal 190  reliability 180  risk 90
+                  tags CORRUPTION VIOLENT     locked
+  - scafidi_photo type PHOTO          room room_killfloor
+                  legal 160  reliability 200  risk 100
+                  tags CORRUPTION
+
+# --- Wire console -----------------------------------------------------------
+# Two bugs: the office where they hold DEACON, and the kill floor where Scafidi
+# gives the order.  The redacted word ("COLD") is a Bench beat, trap "BACK".
+CHANNELS:
+  - ch_office  BUG  room room_office     live
+  - ch_kill    BUG  room room_killfloor  live
+
+WIRE:
+  - 40..55   ch_office quality 200 text "GUARD: HE SITS TILL FIXTURES SAYS SO."
+  - 150..180 ch_kill   quality 170 elem scafidi_voice text "SCAFIDI: PUT HIM IN THE ~COLD~ ROOM." alt "BACK"
+
+# --- Doors ------------------------------------------------------------------
+# The foreman's office is locked with DEACON inside.  SEARCH the door to pick it
+# (noisy - the floor may hear) before you can reach him.
+DOORS:
+  - 6 8 locked
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 20s:                           radio "DEACON's in the foreman's office. Get him. Get him OUT."
+  - at 145s:                          radio "Scafidi's on the kill floor. Stay for the order, or run him out now."
+  - if alarm > 60:                    radio "They've made you. Guns come out in a place like this. Move."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? DEACON's blown. This is a rescue now."
+  photo_done:   "Scafidi, in the frame. Mr. Fixtures himself."
+  win_clean:    "DEACON's out and Scafidi's on tape. We got everything and everyone."
+  win_messy:    "He's out - but the room knows. This place will remember tonight."
+  fail_dead:    "Agent down on the kill floor. Get whoever's left out."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 170 obedience 160 instinct 170 stealth 150 search 160 street_sense 160 trust 175
+  civ_harm_threshold:  0
+  intended_route:      "dock -> catwalk -> pick the office -> free DEACON -> (dare the wire?) -> lead him to the dock -> X"
+  par_time:            360s
+
+END

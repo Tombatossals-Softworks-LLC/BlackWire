@@ -1,0 +1,115 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M10 "The Quiet Rooms"  (hand-authored, Director's Cut doc 05)
+# THE FINALE.  No new systems - everything the game has taught, braided.
+#
+# Vale & Croft's floor of a Michigan Avenue tower, 02:00.  Carpets that eat
+# sound; rooms designed by counsel to have no line of sight and no line of law.
+# The whole objective is ONE sentence in Vale's voice, on tape, inside the
+# warrant Carini staked his career to sign.  Four channels, one earpiece, three
+# minutes of tape, a sweep team, cameras on every approach - and it must be
+# procedurally perfect, or Vale's counsel unravels the warrant in the morning.
+# Mid-meet, Vale says he knows.  He asks the room about the first Cicero.
+# =============================================================================
+
+MISSION_ID:  M10_QUIET_ROOMS
+TITLE:       The Quiet Rooms
+MAP:         m10_quietrooms
+TILESET:     office_a
+MOD:         bw_tension_01
+TIME_LIMIT:  720            # 12:00 - the last long night
+WARRANT_SECONDS: 240        # Carini's warrant: 4:00 of legality
+TAPE_SECONDS: 180           # 3:00 - four channels, one reel
+SEED:        0x10FA
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_quiet:  rect 1 1 11 7    flags LIT OFFICE     # the meet (Vale)
+  room_suite:  rect 15 1 11 7   flags LIT
+  room_corr:   rect 1 9 25 2    flags LIT RESTRICTED # the camera-lined corridor
+  room_core:   rect 1 12 11 5   flags LIT            # the service core (exit)
+  room_office: rect 13 12 13 5  flags LIT HAS_PHONE  # counsel's office
+
+# --- Actors -----------------------------------------------------------------
+# The principals meet; a single house man walks the floor.  The threat is the
+# whole apparatus - the warrant clock, four channels, the sweep, the cameras -
+# not muscle.
+ACTORS:
+  - rookie_agent   at 3,14   dir N
+  - suspect_vale   at 7,3    state IDLE   vision 3 arc NARROW
+  - suspect_croft  at 9,3    state IDLE   vision 3 arc NARROW
+  - guard_house    route patrol_corr   vision 5 arc WIDE   hearing 2
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_corr:  loop  2,9  24,9  24,10  2,10
+
+# --- Objectives -------------------------------------------------------------
+# The whole case is one sentence.  Everything else is optional - and every
+# optional beat is a way to break the procedural-perfection the warrant needs.
+OBJECTIVES:
+  - RECORD      vale_sentence  required     # one sentence in Vale's voice
+  - EXTRACT     rookie_agent   required
+  - PHOTO       suspect_vale   optional     # Vale in the frame (inside the warrant)
+  - AVOID_ALARM perfect        optional     # procedurally perfect: no incident
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - vale_sentence type BUG_RECORDING  room room_quiet
+                  legal 200  reliability 190  risk 90
+                  tags CORRUPTION     locked
+  - vale_photo    type PHOTO          room room_quiet
+                  legal 180  reliability 200  risk 100
+                  tags CORRUPTION
+  - suite_line    type BUG_RECORDING  room room_suite
+                  legal 150  reliability 160  risk 60
+                  tags CORRUPTION     locked
+  - office_line   type BUG_RECORDING  room room_office
+                  legal 140  reliability 160  risk 50
+                  tags CORRUPTION     locked
+
+# --- Wire console -----------------------------------------------------------
+# Four bugs - the meet, the suite, the office, the core.  Vale's sentence is the
+# spine; the sweep will come for the suite.  The redacted word ("CICERO") is the
+# twist itself, a Bench beat (trap "MERIDIAN") - Vale, telling you he knows.
+CHANNELS:
+  - ch_quiet  BUG  room room_quiet   live
+  - ch_suite  BUG  room room_suite   live
+  - ch_office BUG  room room_office  live
+  - ch_core   BUG  room room_core    live
+
+WIRE:
+  - 40..55   ch_core   quality 200 text "SECURITY: FLOOR'S SEALED. THEY'RE IN."
+  - 120..160 ch_quiet  quality 170 elem vale_sentence text "VALE: ASK YOUR BOSS ABOUT THE ~CICERO~." alt "MERIDIAN"
+  - 180..200 ch_suite  quality 200 elem suite_line  text "CROFT: COUNSEL SENDS HIS REGARDS."
+  - 210..230 ch_office quality 200 elem office_line text "VALE: NOBODY LISTENING GETS TO KEEP IT."
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 30s:                           radio "Carini's warrant: four minutes of legal. Four channels, a sweep coming. All of it."
+  - at 100s:                          radio "That's Vale. One sentence in his voice is the whole case. Be on it."
+  - at 175s:                          sweep room_suite 30
+  - if alarm > 60:                    radio "An incident and Vale's counsel unravels the warrant. Perfect or nothing."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow. Last one. Vale's voice, inside the warrant, clean. Then home."
+  photo_done:   "Vale, on film. Counsel himself."
+  win_clean:    "Vale's voice, on tape, inside the warrant, not a mark on it. We have him."
+  win_messy:    "We got the sentence - but not clean. His lawyers have their thread. It'll be a war."
+  fail_dead:    "Sparrow's down. In the quiet rooms. There's no ending that makes that right."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 190 obedience 170 instinct 190 stealth 180 search 170 street_sense 180 trust 200
+  civ_harm_threshold:  0          # procedurally perfect or nothing
+  intended_route:      "core -> corridor (walk, don't work) -> quiet room (Vale's sentence, inside the warrant, off-camera) -> juggle the sweep -> X, spotless"
+  par_time:            420s
+
+END

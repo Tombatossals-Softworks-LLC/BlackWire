@@ -1,0 +1,105 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M08 "The Fundraiser"  (hand-authored, Director's Cut doc 05)
+#
+# The Marshall Hotel ballroom, a black-tie fundraiser.  Malec falls tonight - the
+# counts are ready, the arrest team waits.  But Roan will spend the evening
+# handing off the ward's books to his successor.  Identify him: photograph the
+# handoff, record the introduction.  Two hundred guests, cameras on every service
+# corridor, and zero acceptable incidents - one and Malec's lawyers get the arrest
+# thrown.  You are a waiter tonight.  Walk the floor.  Work off-camera.
+# =============================================================================
+
+MISSION_ID:  M08_FUNDRAISER
+TITLE:       The Fundraiser
+MAP:         m08_marshall
+TILESET:     office_a
+MOD:         bw_tension_01
+TIME_LIMIT:  960            # 16:00 - the whole long evening
+TAPE_SECONDS: 240           # 4:00 - three bugs, one earpiece
+
+SEED:        0x08C4
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_ballroom: rect 1 1 11 7    flags LIT           # the floor + head table
+  room_suite:    rect 15 1 11 7   flags LIT OFFICE    # where the books change hands
+  room_service:  rect 1 9 25 2    flags LIT RESTRICTED # cameras cover the corridor
+  room_lobby:    rect 1 12 11 5   flags LIT           # coat check (exit)
+  room_kitchen:  rect 13 12 13 5  flags LIT
+
+# --- Actors -----------------------------------------------------------------
+# The principals and the guests.  Light security, by design: the threat tonight
+# is the camera grid and two hundred pairs of eyes, not muscle.
+ACTORS:
+  - rookie_agent      at 3,14   dir N
+  - suspect_successor at 16,3   state IDLE   vision 3 arc NARROW
+  - suspect_roan      at 18,3   state IDLE   vision 3 arc NARROW
+  - guard_security    route patrol_service   vision 5 arc WIDE   hearing 2
+  - civilian_guest    route wander_ballroom  vision 2 arc WIDE
+  - civilian_waiter   route wander_kitchen   vision 2 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_service:  loop      2,9   24,9   24,10  2,10
+  wander_ballroom: pingpong  2,5   10,5
+  wander_kitchen:  pingpong  14,13 24,13
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - PHOTO      suspect_successor  required     # the handoff: who Roan hands to
+  - RECORD     intro_tape         required     # the introduction, on the suite bug
+  - EXTRACT    rookie_agent       required
+  - PLANT_BUG  room_ballroom      optional     # a wire under the head table
+  - AVOID_ALARM silent            optional     # a silent op: zero incidents
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - intro_tape      type BUG_RECORDING  room room_suite
+                    legal 190  reliability 180  risk 80
+                    tags CORRUPTION     locked
+  - successor_photo type PHOTO          room room_suite
+                    legal 180  reliability 200  risk 90
+                    tags CORRUPTION
+
+# --- Wire console -----------------------------------------------------------
+# Three bugs: the head table (planted tonight), the suite where the books change
+# hands, and the coat-check line.  The redacted word ("SIGNS") is a Bench beat
+# (trap "PAYS") - the successor is the forger, promoted.
+CHANNELS:
+  - ch_head   BUG  room room_ballroom
+  - ch_suite  BUG  room room_suite    live
+  - ch_lobby  BUG  room room_lobby    live
+
+WIRE:
+  - 40..55   ch_lobby quality 200 text "COAT CHECK: THEY'RE ALL UPSTAIRS NOW."
+  - 150..180 ch_suite quality 170 elem intro_tape text "ROAN: MEET THE MAN WHO ~SIGNS~ NOW." alt "PAYS"
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 40s:                           radio "Two hundred guests, cameras on the service floor. Work off-camera."
+  - at 145s:                          radio "Roan's introducing the successor in the suite. Face and tape."
+  - if alarm > 60:                    radio "That's an incident. Malec's lawyers just got their opening."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? You're a waiter tonight. Blend."
+  photo_done:   "Got the successor. Roan's whole plan, in one frame."
+  win_clean:    "Face and tape, and not one camera caught us. The Firm has a bench - now so do we."
+  win_messy:    "We got it - but we tripped a camera. That arrest just got harder to keep."
+  fail_dead:    "Agent down at a black-tie fundraiser. This will be in the papers."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 170 obedience 170 instinct 170 stealth 170 search 160 street_sense 160 trust 175
+  civ_harm_threshold:  0          # zero acceptable incidents
+  intended_route:      "lobby -> ballroom (plant the head table) -> service corridors (walk, don't work) -> suite (photo + tape, off-camera) -> X, clean"
+  par_time:            360s
+
+END

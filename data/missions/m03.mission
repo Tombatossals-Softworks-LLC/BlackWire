@@ -1,0 +1,116 @@
+# =============================================================================
+# BLACK WIRE: The Cicero Tapes
+# Mission source - M03 "Municipal Records"  (hand-authored, Director's Cut doc 05)
+#
+# The county records office, after midnight.  The chain-of-title on the Cermak
+# warehouse is in a filing drawer on the records floor; the parcel numbers on it
+# are the ACT column of the first count.  The guards here are sleepy - a night
+# man with a kettle - and being seen is survivable.  The op that fails isn't the
+# one that's spotted; it's the one that leaves a TRACE.  Photograph the file,
+# tap what the night desk says on the phone, and be gone with nothing moved and
+# nobody the wiser.  Someone else has been in this file already.
+# =============================================================================
+
+MISSION_ID:  M03_MUNICIPAL_RECORDS
+TITLE:       Municipal Records
+MAP:         m03_records
+TILESET:     office_a
+MOD:         bw_tension_01
+TIME_LIMIT:  600            # 10:00 - a patient paper op, no meeting to catch
+TAPE_SECONDS: 180           # 3:00 - a thin reel; the phone line is brief
+SEED:        0x03A7
+
+# --- Rooms ------------------------------------------------------------------
+ROOMS:
+  room_lobby:     rect 1 1 7 8    flags LIT
+  room_records:   rect 9 1 18 8   flags LIT OFFICE       # the filing floor
+  room_corridor:  rect 1 10 7 3   flags LIT
+  room_office:    rect 19 10 8 3  flags LIT HAS_PHONE    # night desk + phone
+  room_elevator:  rect 9 10 9 3   flags LIT
+  room_basement:  rect 1 14 26 5  flags RESTRICTED       # dead records
+
+# --- Actors -----------------------------------------------------------------
+# A skeleton night crew.  Low vision, narrow arcs: they are not the threat -
+# the floor indicator over the elevator and your own footprints are.
+ACTORS:
+  - rookie_agent     at 3,5     dir N
+  - guard_night      route patrol_records   vision 4 arc NARROW   hearing 2
+  - guard_desk       route patrol_lower     vision 4 arc NARROW   hearing 2
+  - civilian_janitor route wander_base       vision 2 arc WIDE
+
+# --- Patrol routes (compiler-verified walkable) -----------------------------
+ROUTES:
+  patrol_records: loop      10,2   25,2   25,7   10,7
+  patrol_lower:   loop      20,11  25,11  25,12  20,12
+  wander_base:    pingpong  3,15   24,15
+
+# --- Objectives -------------------------------------------------------------
+OBJECTIVES:
+  - COLLECT      contract_file    required     # Cermak chain-of-title (the ACT)
+  - EXTRACT      rookie_agent     required
+  - AVOID_ALARM  notrace          optional     # leave no trace (the real test)
+  - COLLECT      prequal_list     optional     # 51st ward pre-qual list
+  - COLLECT      tillman_1968     optional     # the misfiled 1968 folder (hidden)
+  - RECORD       phone_parcels    optional     # the night desk on the tapped line
+
+# --- Fail conditions --------------------------------------------------------
+FAIL_CONDITIONS:
+  - rookie_dead
+  - global_alarm_timer_expired
+  - key_evidence_destroyed
+
+# --- Evidence ---------------------------------------------------------------
+EVIDENCE:
+  - contract_file   type DOCUMENT       room room_records   at 23,3
+                    legal 180  reliability 190  risk 40
+                    tags CORRUPTION FINANCIAL
+  - prequal_list    type DOCUMENT       room room_records   at 10,6
+                    legal 140  reliability 170  risk 50
+                    tags CORRUPTION
+  - tillman_1968    type DOCUMENT       room room_basement  at 22,17
+                    legal 120  reliability 160  risk 30
+                    tags CORRUPTION
+  - phone_parcels   type BUG_RECORDING  room room_office
+                    legal 150  reliability 160  risk 40
+                    tags CORRUPTION FINANCIAL     locked   # captured on the TAP
+
+# --- Wire console -----------------------------------------------------------
+# One channel, and it is a TAP - the first phone tap in the campaign, already on
+# the records-office line when the op begins.  The night clerk takes one call.
+# The redacted word ("CERMAK") is a Bench beat, with a forgery trap ("CERAK").
+CHANNELS:
+  - ch_tap  TAP  room room_office  live
+
+WIRE:
+  - 30..45  ch_tap quality 200 text "CLERK: RECORDS, NIGHT DESK. ...HELLO?"
+  - 60..85  ch_tap quality 150 elem phone_parcels text "CLERK: THE ~CERMAK~ PARCELS. RE-FILE THEM." alt "CERAK"
+
+# --- Doors ------------------------------------------------------------------
+# The elevator to the dead-records basement is locked at night.  SEARCH it to
+# pick it (noisy, and the floor indicator is watching) - the misfiled 1968
+# folder is down there, and nobody told you to look.
+DOORS:
+  - 13 13 locked
+
+# --- Events -----------------------------------------------------------------
+EVENTS:
+  - at 30s:                           radio "Records office. One guard, one kettle. Easy - if you're clean."
+  - at 240s:                          radio "Someone's read this file before us. A page is gone."
+  - if alarm > 60:                    radio "That's a trace. They'll know somebody was here."
+
+# --- Radio / dialogue bank --------------------------------------------------
+DIALOGUE:
+  intro:        "Comms check. Sparrow, you read me? Paper tonight - no meeting."
+  photo_done:   "Got the chain-of-title. Parcel numbers and all."
+  win_clean:    "Clean out. Nothing moved. They'll never know we read it."
+  win_messy:    "We've got it - but we left prints. The Firm re-papers by morning."
+  fail_dead:    "Agent down in a filing room. God, of all places."
+
+# --- Difficulty tuning ------------------------------------------------------
+TUNING:
+  rookie_stats:        nerve 150 obedience 170 instinct 150 stealth 150 search 150 street_sense 130 trust 160
+  civ_harm_threshold:  1          # the janitor is a person, not an alarm
+  intended_route:      "lobby -> records floor (photograph the file) -> office phone tap -> optional basement folder -> X, no trace"
+  par_time:            300s
+
+END
