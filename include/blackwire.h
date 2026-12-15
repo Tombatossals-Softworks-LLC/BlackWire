@@ -72,7 +72,7 @@
 #define MAX_EVENTS      32
 #define MAX_INVENTORY   8
 #define MAX_LOG_LINES   11                      /* MON 4 visible rows        */
-#define LOG_LINE_CHARS  24                      /* MON 4 columns             */
+#define LOG_LINE_CHARS  23                      /* MON 4 columns             */
 
 /* --- Meters (0..255 range; displayed scaled) ----------------------------- */
 #define METER_MAX       255
@@ -256,6 +256,7 @@ typedef enum {
 /* Game context flags (GameContext.flags).                                   */
 #define GF_PAUSED      0x01
 #define GF_ACTION_MODE 0x02
+#define GF_RUSH        0x10   /* stakeout time, until traffic or danger       */
 #define GF_DEBUG       0x04
 #define GF_TRACE_LEFT  0x08   /* the block turned: a no-trace op is blown      */
 
@@ -312,8 +313,18 @@ typedef struct {
     u8  target_ty;
     u8  hp;              /* abstract condition                               */
     u8  anim;            /* current animation frame base                     */
-    u8  reserved[34];    /* pad to exactly 64 bytes; keeps on-disk stable    */
+    u8  step_cool;       /* ticks until this actor may enter the next tile   */
+    u8  wp_tx, wp_ty;    /* doorway sub-target while crossing rooms          */
+    u8  wp_from;         /* the room that waypoint leads out of (ID_NONE)    */
+    u8  wp_next;         /* the room that waypoint leads INTO (ID_NONE)      */
+    u8  wp_goal;         /* the room the route was planned TOWARD (ID_NONE)  */
+    u8  reserved[28];    /* pad to exactly 64 bytes; keeps on-disk stable    */
 } Actor;
+
+/* The Actor record is load-bearing: 24 of them sit in GameContext and the
+ * mission format's actor table is written against this layout.  A stray field
+ * that pushes it past 64 bytes must break the BUILD, not a play session. */
+typedef char bw_assert_actor_is_64[(sizeof(Actor) == 64) ? 1 : -1];
 
 /* --- Rookie state (32 bytes) - the player's agent ------------------------ */
 typedef struct {
@@ -355,7 +366,8 @@ typedef struct {
     u8  collected;       /* 0 hidden,1 captured,2 logged,3 spoiled           */
     u8  collected_tick_hi;
     u8  collected_tick_lo;
-    u8  reserved[18];
+    u8  anchored, tx, ty; /* physical item, zero flag for legacy records */
+    u8  reserved[15];
 } Evidence;
 
 /* Evidence.collected states spelled out for readability.                    */
@@ -460,6 +472,9 @@ typedef struct {
     u8 hotcmd;           /* Command from a hotkey, or CMD_NONE               */
     u8 point_valid;      /* mouse / joystick points at a specific tile       */
     u8 point_tx, point_ty;
+    u8 click, click_y;   /* left button only, screen coordinates at press */
+    u16 click_x;
+    u8 rush_key;         /* F2: stakeout time */
     u8 focus_cycle;      /* edge: tab                                        */
     u8 pause_key;        /* edge: F1 - hold / resume surveillance            */
     /* Wire console (Director's Cut doc 02: left hand on the wire). */
@@ -485,6 +500,8 @@ typedef struct {
     Evidence     evidence[MAX_EVIDENCE];
     PatrolRoute  routes[MAX_ROUTES];
     Objective    objectives[MAX_OBJECTIVES];
+    char         intro[2][34];        /* BWAD NOTE: case leads */
+    char         caption[MAX_OBJECTIVES][17];
     MissionEvent events[MAX_EVENTS];
 
     /* Meters & timers. */

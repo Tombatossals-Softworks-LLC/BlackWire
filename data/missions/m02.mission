@@ -12,11 +12,13 @@
 
 MISSION_ID:  M02_SOCIAL_CLUB
 TITLE:       The Social Club
+INTEL_1:     MALONE'S TRUCK PAID FOR A HOUSE.
+INTEL_2:     SCAFIDI KNOWS WHO KEPT THE KEYS.
 MAP:         m02_social_club
-TILESET:     industrial_a
+TILESET:     club
 MOD:         bw_tension_01
-TIME_LIMIT:  840            # 14:00 - a patient, crowded op
-TAPE_SECONDS: 300           # 5:00 of tape; the meet is short but late
+TIME_LIMIT:  420            # 7:00 - was 840 with the last beat at 250s
+TAPE_SECONDS: 150           # 2:30 of tape; the meet is short but late
 SEED:        0x02C1
 
 # --- Rooms ------------------------------------------------------------------
@@ -51,12 +53,12 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - PLANT_BUG  room_backroom      required     # the wire on the meeting
-  - PHOTO      suspect_scafidi    required     # the handshake: WHO + WHO
-  - RECORD     audio_deal         required     # the deal, on tape
-  - EXTRACT    rookie_agent       required
-  - PHOTO      suspect_muran      optional     # the cop at the table (HOT)
-  - COLLECT    dropped_envelope   optional     # a courier's slip in the cellar
+  - PLANT_BUG  room_backroom      required "BUG BACK ROOM"     # the wire on the meeting
+  - PHOTO      suspect_scafidi    required "PHOTO SCAFIDI"     # the handshake: WHO + WHO
+  - RECORD     audio_deal         required "C1 HOUSE DEAL"     # the deal, on tape
+  - EXTRACT    rookie_agent       required "EXIT CLUB"
+  - PHOTO      suspect_muran      optional "PHOTO MURAN"     # the cop at the table (HOT)
+  - COLLECT    dropped_envelope   optional "CELLAR ENVELOPE"     # a courier's slip in the cellar
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -102,8 +104,16 @@ DOORS:
 
 # --- Events -----------------------------------------------------------------
 EVENTS:
+  - at 30s:                           radio "Cards up front, business in back. You want the back."
+  - at 60s:                           radio "Bartender clocks every face. Don't let him clock yours twice."
   - at 90s:                           radio "Card game's loud tonight. Use it."
-  - at 240s:                          radio "That's the lieutenant at the bar. Off the books."
+  - at 145s:                          radio "Scafidi just sat down. That's our man."
+  - at 180s:                          radio "Counting out loud. The bagman trusts this room."
+  - at 215s:                          radio "Archer House, Friday. That's a place and a date - get it clean."
+  - at 245s:                          radio "That's the lieutenant at the bar. Off the books."
+  - at 280s:                          radio "Muran wants it off the phones. Good thing we wired the walls."
+  - at 310s:                          radio "They're settling up. That room empties fast when it empties."
+  - at 335s:                          radio "Last hands are down. Be gone before the lights come up."
   - if alarm > 60:                    radio "The room's turning. Somebody made him."
   - if alarm > 60:                    corrupt_police_arrive after 90s
   - if objective PLANT_BUG:           radio "Wire's on the back room. Keep them talking."
@@ -121,6 +131,6 @@ TUNING:
   rookie_stats:        nerve 140 obedience 170 instinct 150 stealth 130 search 140 street_sense 120 trust 160
   civ_harm_threshold:  0          # the party is a trap for a careless player
   intended_route:      "street shadow -> card room (crowd cover) -> back room bug+photo -> bar -> cellar -> X"
-  par_time:            360s
+  par_time:            300s
 
 END

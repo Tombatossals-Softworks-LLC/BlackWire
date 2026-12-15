@@ -199,6 +199,24 @@ static u8 s_rk_ptx = 0xFF, s_rk_pty = 0xFF;
 #define TVIEW_CODE     2
 static u8 s_title_view = TVIEW_LOGO;
 
+/* First-op tutor: which lines the handler has already been told (see
+ * tutor_step below).  Declared here so tick_brief can re-arm it. */
+#define TUT_WELCOME  0x01
+#define TUT_ORDER    0x02
+#define TUT_BUG      0x04
+#define TUT_TAPE     0x08
+#define TUT_DONE     0x10
+static u8 s_tut;
+
+
+/* Menu pages redraw only when something on them changed: a full page of
+ * text is a sizeable slice of a second at 7 MHz, and burning it on every
+ * frame is what made the case files feel like wading through tar on real
+ * hardware.  Input, a state switch, an in-progress fade, or the pointer
+ * picking a row marks the UI dirty; a slow safety refresh catches anything
+ * forgotten. */
+static u8 s_ui_dirty = 1;
+
 /* Case-code entry state (18 slots cycled with the stick). */
 static char s_code_buf[CODE_CHARS + 1];
 static u8   s_code_cur;
@@ -259,7 +277,7 @@ static void tick_intro(const InputIntent *in)
 /* Attract mode: left alone on the logo, the disk demonstrates itself - after
  * ~15 s it flips to the controls card for ~8 s and back, forever, until any
  * input reclaims it.  (Ticks are the 25 Hz logic rate.) */
-#define ATTRACT_IDLE  375
+#define ATTRACT_IDLE  750           /* 30 s: let a reader sit with the title */
 #define ATTRACT_SHOW  200
 static u16 s_title_idle;
 static u16 s_attract;                    /* >0: attract owns the controls view */
@@ -387,6 +405,9 @@ static u8 s_board_view;
 static u8 s_wire_scroll;
 /* Which face of the case files is up: 0 = mission list, 1 = OPERATION PARAMETERS. */
 static u8 s_camp_view;
+/* Selection fast path: dossier rows whose pixels are stale (bit i = row i).
+ * state_render repaints just these when nothing else on the page changed. */
+static u16 s_sel_fastrows;
 
 static void tick_campaign(const InputIntent *in)
 {
@@ -418,10 +439,34 @@ static void tick_campaign(const InputIntent *in)
         }
         return;
     }
+    /* The pointer works the dossier list directly: hovering an unlocked row
+     * selects it, so click-to-open is true point-and-click (the keyboard and
+     * joystick still step the cursor).  Only a pointer that actually MOVED
+     * this tick selects - a parked mouse never fights the arrows, and the
+     * host build's fixed pointer never selects anything (tests unchanged). */
+    {
+        static int s_hpx = -1, s_hpy = -1;
+        int px = input_pointer_x(), py = input_pointer_y();
+        if (px != s_hpx || py != s_hpy) {
+            if (s_hpx >= 0 && px >= 4 && px < SCREEN_W - 4 &&
+                py >= 19 && py < 19 + CAMPAIGN_COUNT * 16) {
+                int row = (py - 19) / 16;
+                if (row < (int)g_campaign.unlocked &&
+                    (u8)row != g_campaign.selected) {
+                    s_sel_fastrows |= (u16)((1u << g_campaign.selected) |
+                                            (1u << row));
+                    g_campaign.selected = (u8)row;
+                    audio_sfx(SFX_UI_MOVE);
+                }
+            }
+            s_hpx = px; s_hpy = py;
+        }
+    }
     sel = (int)g_campaign.selected + in->dy;
     if (sel < 0) sel = 0;
     if (sel >= g_campaign.unlocked) sel = g_campaign.unlocked - 1;
     if ((u8)sel != g_campaign.selected) {
+        s_sel_fastrows |= (u16)((1u << g_campaign.selected) | (1u << sel));
         g_campaign.selected = (u8)sel;
         audio_sfx(SFX_UI_MOVE);            /* cursor step */
     }
@@ -505,12 +550,23 @@ static void tick_brief(const InputIntent *in)
          * real floppy takes long seconds and the engine blocks inside the
          * read - put the disk card up first or the player stares at a
          * frozen, half-faded screen and calls the machine hung. */
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+        render_diag_mark(0x91);
+#endif
         render_loading_card();
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+        render_diag_mark(0x92);
+#endif
+        s_tut = 0;                       /* a fresh op re-arms the tutor */
         if (!mission_load(campaign_mission_id(g_campaign.selected))) {
             bw_log("MISSION LOAD FAILED.");
             g_game.state = GS_CAMPAIGN;
             return;
         }
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+        render_diag_mark(0x93);
+#endif
+        return;
     }
     /* Render dossier/intel; wait for the player to deploy. */
     if (in->confirm) {
@@ -584,23 +640,88 @@ static void sfx_silence_policy(void)
 /*
  * tick_van - the core gameplay tick (25 Hz).  Order matches TDD section 2.
  */
-static void tick_van(const InputIntent *in)
+/* --- The handler's first night ------------------------------------------- *
+ * There is no tutorial anywhere in the game: three separate audits said the
+ * same thing, and the only reference is a static card behind the title.  This
+ * is the cheapest honest fix - a few contextual lines on the wire ticker
+ * during the FIRST operation, each fired once, each triggered by the state
+ * the player is actually in rather than by a timer.  It teaches the three
+ * things that are genuinely unguessable (you order the agent, tape is finite
+ * and only rolls when you say, the meet happens once) and then shuts up for
+ * good.  Later ops never see it. */
+static void tutor_step(void)
 {
-    /* F1 holds the operation: the world freezes, the van keeps painting. */
-    if (in->pause_key) g_game.flags ^= GF_PAUSED;
-    if (g_game.flags & GF_PAUSED) return;
+    Actor *rk;
+    if (g_campaign.selected != 0) return;        /* the first op only        */
+    if (difficulty_mode() > DIFF_DETECTIVE) return;  /* not for veterans     */
+    rk = actor_rookie();
+    if (rk == NULL) return;
 
-    if (vanheat_made()) {
-        /* Modal: the van's been made and the handler owes a decision before
-         * anything else moves on the console.  FIRE relocates (go dark),
-         * ESC holds (keep coverage, keep climbing). */
-        if (in->confirm)      vanheat_relocate();
-        else if (in->cancel)  vanheat_hold();
-    } else if (!vanheat_blackout()) {
-        van_update(in);      /* menu cursor, command issue, the wire console */
+    if (!(s_tut & TUT_WELCOME)) {
+        s_tut |= TUT_WELCOME;
+        van_radio("NEST, I NEED A ROUTE. CLICK THE FLOOR TO MOVE.");
+        return;
     }
+    /* He is standing still with nothing to do: show them how to move him. */
+    if (!(s_tut & TUT_ORDER) && g_game.rookie.active_cmd == CMD_NONE &&
+        g_game.mission_clock > 5 * TICKS_PER_SEC) {
+        s_tut |= TUT_ORDER;
+        van_radio("CLICK ORDERS. F2 SPEEDS UP A QUIET WATCH.");
+        return;
+    }
+    /* He is carrying a bug and standing in the room it belongs in. */
+    if (!(s_tut & TUT_BUG) && (g_game.rookie.flags & RKF_HASBUG) &&
+        command_available(CMD_PLANT_BUG)) {
+        s_tut |= TUT_BUG;
+        van_radio("CLICK ME TO PLANT THE BUG. OR PRESS B.");
+        return;
+    }
+    /* A channel is live and the reel is not turning: the single most costly
+     * thing a new handler does is listen to a meet without recording it. */
+    if (!(s_tut & TUT_TAPE) && wire_channel(0) != NULL &&
+        wire_channel(0)->state == WS_LIVE && !wire_recording()) {
+        s_tut |= TUT_TAPE;
+        van_radio("SPACE STARTS TAPE. STOP ON FILED.");
+        return;
+    }
+    if ((s_tut & (TUT_WELCOME | TUT_ORDER | TUT_BUG | TUT_TAPE)) ==
+        (TUT_WELCOME | TUT_ORDER | TUT_BUG | TUT_TAPE)) {
+        s_tut |= TUT_DONE;
+    }
+}
+
+/* Accelerate quiet surveillance only. Every extra step runs the complete
+ * simulation with neutral input. No jumping over a guard, sweep or line. */
+static int quiet_watch(void)
+{
+    u8 i;
+    if (g_game.state != GS_VAN || g_game.result != RESULT_RUNNING ||
+        g_game.alarm || g_game.corrupt_timer || g_game.rookie.active_cmd ||
+        vanheat_made() || vanheat_blackout() || wire_recording() ||
+        wire_sweep_active() || wire_traffic() ||
+        (warrant_active() && warrant_valid() && warrant_secs_left() <= 15) ||
+        g_game.mission_clock + 30u * TICKS_PER_SEC >= g_game.time_limit_ticks)
+        return FALSE;
+    if (difficulty_mode() <= DIFF_DETECTIVE) {
+        const WireLine *next = wire_next_required();
+        if (next && g_game.mission_clock / TICKS_PER_SEC + 5 >= next->t_start)
+            return FALSE;  /* give the operator time to change channels */
+    }
+    for (i = 0; i < MAX_ACTORS; ++i) {
+        const Actor *a = &g_game.actors[i];
+        if ((a->type == ACTOR_GUARD || a->type == ACTOR_CORRUPT_COP) &&
+            (a->suspicion || a->state == ST_SEARCHING ||
+             a->state == ST_CHASING || a->state == ST_ALERT)) return FALSE;
+    }
+    return TRUE;
+}
+
+static void van_world(void)
+{
     /* The world runs regardless - during a blackout the agent is alone with
      * his last order and his instincts, and tape you can't hear runs out. */
+    tutor_step();            /* the first op teaches itself (once, briefly)  */
+    actors_motion_tick();    /* step timers + sub-tile easing (the walk)     */
     wire_step();             /* tape economy, transcript capture / misses    */
     command_step();          /* advance the rookie's active order            */
     ai_rookie_step();        /* nerve / instinct / stress / panic            */
@@ -626,6 +747,49 @@ static void tick_van(const InputIntent *in)
     }
 }
 
+static void tick_van(const InputIntent *in)
+{
+    int step;
+    int hold_click = in->click && in->click_x < VIEW_W &&
+                     in->click_y >= VIEW_Y + VIEW_H && in->click_y < VIEW_Y + VIEW_H + 10;
+    if (in->pause_key || hold_click) {
+        g_game.flags ^= GF_PAUSED;
+        if (hold_click) { g_game.flags &= (u8)~GF_RUSH; return; }
+    }
+    if (g_game.flags & GF_PAUSED) {
+        g_game.flags &= (u8)~GF_RUSH;
+        return;
+    }
+    if (vanheat_made()) {
+        if (in->click) {
+            int row = in->click_y - (VIEW_Y + VIEW_H / 2 - 19);
+            if (in->click_x < 8 || in->click_x >= VIEW_W - 8 || row < 14 || row > 35)
+                return;
+            if (row < 25) vanheat_relocate();
+            else vanheat_hold();
+        } else if (in->confirm) vanheat_relocate();
+        else if (in->cancel || in->dy > 0) vanheat_hold();
+        else return; /* the decision holds the clock, including the wire */
+    } else if (!vanheat_blackout()) {
+        if (in->cancel || in->hotcmd || in->rec_toggle || in->chan_sel ||
+            in->mark_key || in->power_key) g_game.flags &= (u8)~GF_RUSH;
+        van_update(in);
+    }
+    van_ticker_step();
+    if ((g_game.flags & GF_RUSH) && !quiet_watch()) {
+        g_game.flags &= (u8)~GF_RUSH;
+        bw_log("X4 needs a quiet watch.");
+    }
+    for (step = 0; step < 4; ++step) {
+        van_world();
+        if (!(g_game.flags & GF_RUSH)) break;
+        if (!quiet_watch()) {
+            g_game.flags &= (u8)~GF_RUSH;
+            break;
+        }
+    }
+}
+
 /*
  * tick_action - direct-control emergency sub-mode.  Reuses the van framebuffer
  * with an expanded viewport; the joystick drives the rookie directly.
@@ -638,6 +802,7 @@ static void tick_action(const InputIntent *in)
     /* Direct 8-way control + context fire; action_step keeps the world running
      * and clears GF_ACTION_MODE when the threat breaks. */
     action_step(in);
+    van_ticker_step();
     sparrow_tick();
     sfx_footstep_check();     /* footfall under direct control too */
     sfx_heartbeat_check();    /* the pulse follows him out of the van */
@@ -772,6 +937,10 @@ static void tick_debrief(const InputIntent *in)
         } else {
             /* Recoverable fail, a captured agent, or an IA replacement: the
              * case files, not the defeat screen. */
+            if (g_game.result != RESULT_FAIL &&
+                g_campaign.selected + 1 < g_campaign.unlocked &&
+                !g_campaign.results[g_campaign.selected + 1])
+                ++g_campaign.selected;
             g_game.state = GS_CAMPAIGN;
         }
     }
@@ -852,12 +1021,8 @@ static void state_tick(const InputIntent *in)
     g_game.prev_state = entering;
 }
 
-/* Menu pages redraw only when something on them changed: a full page of
- * text is a sizeable slice of a second at 7 MHz, and burning it on every
- * frame is what made the case files feel like wading through tar on real
- * hardware.  Input, a state switch, or an in-progress fade marks the UI
- * dirty; a slow safety refresh catches anything forgotten. */
-static u8 s_ui_dirty = 1;
+/* (s_ui_dirty is declared above the tick handlers so the pointer-hover
+ * selection in tick_campaign can mark the page for repaint.) */
 
 /* Did this loop iteration run at least one logic tick?  The live screens'
  * world only changes on ticks (25 Hz), so Amiga skips their repaint on
@@ -878,11 +1043,14 @@ static void state_render(void)
                               s_title_view == TVIEW_CONTROLS ? SCREEN_CONTROLS :
                               s_title_view == TVIEW_CODE     ? SCREEN_CODE :
                               SCREEN_TITLE);                     break;
-        case GS_BRIEF:    render_static_screen(SCREEN_BRIEF);   break;
+        case GS_BRIEF:
+            /* The entry tick owns the disk read. Before it runs, the header
+             * still belongs to the previous case. Keep the menu on screen. */
+            if (g_game.prev_state == GS_BRIEF) render_static_screen(SCREEN_BRIEF);
+            break;
         case GS_GAMEOVER: render_static_screen(s_end_which);    break;
         case GS_VAN:
         case GS_ACTION:
-        case GS_BENCH:
 #ifdef TARGET_AMIGA
             /* No logic tick ran: the world is exactly as last drawn.  Keep
              * the pacing and the display, skip the repaint (host keeps
@@ -893,24 +1061,37 @@ static void state_render(void)
             }
 #endif
             render_begin_frame();
-            if (g_game.state == GS_BENCH) bench_render();
-            else                          van_render();
+            van_render();
             render_end_frame();
             break;
+        case GS_BENCH:      /* its spinner ticks in bench_update now, so the
+                             * page only repaints when something changed    */
         case GS_DEBRIEF:
         case GS_CAMPAIGN:
         case GS_CASEBOARD:
         case GS_FINALCHOICE:
             /* Menu pages: skip the repaint entirely when nothing changed
-             * (see s_ui_dirty).  The 32-frame safety refresh keeps any
-             * overlooked animation alive at a slow blink. */
-            if (!s_ui_dirty && (s_frame & 31u) != 0u) {
+             * (see s_ui_dirty).  The safety refresh catches anything
+             * forgotten at a slow ~2.5 s cadence: these pages have no
+             * self-animation, so a tighter cadence only buys pointer
+             * stutter (the repaint freezes the loop for its duration). */
+            if (!s_ui_dirty && s_sel_fastrows &&
+                g_game.state == GS_CAMPAIGN && !s_camp_view) {
+                render_campaign_select(s_sel_fastrows);   /* two rows, done */
+                s_sel_fastrows = 0;
+                render_idle_frame();
+                break;
+            }
+            if (!s_ui_dirty && (s_frame & (g_game.state == GS_BENCH ? 7u : 127u)) != 0u) {
                 render_idle_frame();
                 break;
             }
             s_ui_dirty = 0;
+            s_sel_fastrows = 0;            /* the full repaint covers these */
             render_begin_frame();
-            if (g_game.state == GS_CAMPAIGN) {
+            if (g_game.state == GS_BENCH) {
+                bench_render();
+            } else if (g_game.state == GS_CAMPAIGN) {
                 if (s_camp_view) render_skill();
                 else             render_campaign();
             } else if (g_game.state == GS_CASEBOARD) {
@@ -961,7 +1142,7 @@ static void screen_fade(void)
     int both_gp = (st == GS_VAN || st == GS_ACTION) &&
                   (prev == GS_VAN || prev == GS_ACTION);
     if (st != prev && is_live && !both_gp) {
-        lvl = 2;                       /* just entered: start bright, snap up  */
+        lvl = 10;                      /* readable even on the first slow frame */
     } else if (is_live && lvl < 16) {
         lvl = (u8)(lvl + 4 > 16 ? 16 : lvl + 4);  /* 4-step punch-in, ~0.1s   */
     } else if (!is_live) {
@@ -979,6 +1160,9 @@ void bw_frame(void)
     static u8  vbl_owed = 1;    /* seed so the very first frame runs a tick */
     u32 vb, d;
 
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    render_diag_mark(0x10);
+#endif
     input_sample();     /* latch raw devices (once per frame)                */
     audio_service();    /* ptplayer step + SFX channel management            */
 
@@ -995,28 +1179,56 @@ void bw_frame(void)
         u8 entered = g_game.state;
         vbl_owed = (u8)(vbl_owed - 2);
         input_resolve(&intent);   /* one resolved intent per logic tick      */
-        if (intent.dx || intent.dy || intent.confirm || intent.cancel ||
-            intent.focus_cycle || intent.pause_key || intent.rec_toggle ||
-            intent.mark_key || intent.power_key || intent.chan_sel ||
-            intent.hotcmd != CMD_NONE)
-            s_ui_dirty = 1;
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+        if (intent.confirm || intent.cancel || intent.dy || intent.dx)
+            render_diag_intent((u8)((intent.confirm ? 16 : 0) |
+                                    (intent.cancel  ?  8 : 0) |
+                                    (intent.dy > 0  ?  4 : 0) |
+                                    (intent.dy < 0  ?  2 : 0) |
+                                    (intent.dx      ?  1 : 0)));
+#endif
+        {
+            /* A pure UP/DOWN on the case-files list is served by the row
+             * fast path (render_campaign_select) - everything else still
+             * repaints the page. */
+            int pure_step = (g_game.state == GS_CAMPAIGN && !s_camp_view &&
+                             intent.dy && !intent.dx && !intent.confirm &&
+                             !intent.cancel && !intent.focus_cycle &&
+                             !intent.pause_key && !intent.rec_toggle &&
+                             !intent.mark_key && !intent.power_key &&
+                             !intent.chan_sel && intent.hotcmd == CMD_NONE);
+            if (!pure_step &&
+                (intent.dx || intent.dy || intent.confirm || intent.cancel ||
+                 intent.focus_cycle || intent.pause_key || intent.rec_toggle ||
+                 intent.mark_key || intent.power_key || intent.chan_sel ||
+                 intent.hotcmd != CMD_NONE))
+                s_ui_dirty = 1;
+        }
         state_tick(&intent);
         if (g_game.state != entered) s_ui_dirty = 1;
         s_ticked = 1;
     }
 
     screen_fade();      /* screen-transition fade-in for game screens        */
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    render_diag_mark(0xA3);
+#endif
     state_render();
     /* The hardware-sprite pointer rides every screen; a live frame also flips
      * it back from the loading reel to the arrow.  Host: both are no-ops. */
     render_pointer_update(input_pointer_x(), input_pointer_y());
     s_frame++;
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    render_diag_mark(0xFF);                 /* healthy end of a full frame */
+    render_diag_count((u16)s_frame);
+#endif
 }
 
 /*
  * bw_run - the main loop.  On Amiga this blocks on VBlank inside the platform
  * layer; on the host it free-runs (optionally capped) until GS_QUIT.
  */
+#ifndef BW_REPLAY
 static void bw_run(u32 max_frames)
 {
     while (g_game.state != GS_QUIT) {
@@ -1026,6 +1238,7 @@ static void bw_run(u32 max_frames)
         }
     }
 }
+#endif
 
 /* ========================================================================= *
  * HOST SELF-TEST
@@ -1048,10 +1261,16 @@ static void check(int cond, const char *what)
     }
 }
 
+static int bw_bake_verify(void);        /* defined below with the harnesses */
+static int bw_badblob_verify(void);     /* malformed-container fuzz */
+static int bw_gallery_verify(void);
+static int bw_textfit_verify(void);     /* no label runs off the screen */
+
 static int bw_selftest(void)
 {
     u16 a, b;
     s_test_fail = 0;
+    campaign_use_test_save();
     printf("BLACK WIRE self-test\n");
 
     /* RNG determinism: same seed -> same sequence. */
@@ -1275,12 +1494,25 @@ static int bw_selftest(void)
         check(actor_rookie()->ty == 3,
               "action_step moves the rookie under direct control");
 
-        /* Reach the exit and fire -> EXTRACT completes. */
-        action_step(&mv);                            /* (2,3) -> (2,4) exit */
+        /* Reach the exit and fire -> EXTRACT completes.  He WALKS there now
+         * (actor_step_period paces every stride), so hold the direction down
+         * and let the ticks run, exactly as a player holding the stick would. */
+        {
+            int t;
+            for (t = 0; t < 40 && actor_rookie()->ty < 4; ++t) action_step(&mv);
+        }
         {
             InputIntent fire;
             memset(&fire, 0, sizeof(fire));
             fire.confirm = 1;
+            g_game.hdr.objective_count = 2;
+            g_game.objectives[1].type = OBJ_RECORD;
+            g_game.objectives[1].flags = OF_REQUIRED;
+            g_game.objectives[1].state = 0;
+            action_step(&fire);
+            check(!g_game.objectives[0].state,
+                  "an early exit cannot bank extraction for later");
+            g_game.objectives[1].state = 1;
             action_step(&fire);
         }
         check(g_game.objectives[0].state == 1,
@@ -1483,16 +1715,44 @@ static int bw_selftest(void)
         van_init();
         check(van_ticker_line()[0] == 0, "the wire ticker starts idle");
         bw_radio("WIRE IS LIVE");
-        van_ticker_step();
-        van_ticker_step();                       /* one char per two steps */
+        van_ticker_step();                       /* one char per step now */
         check(van_ticker_line()[0] == 'W' && van_ticker_line()[1] == 0,
               "radio traffic types out character by character");
+        van_ticker_step();
+        check(van_ticker_line()[1] == 'I' && van_ticker_line()[2] == 0,
+              "and keeps typing one glyph per tick, not one per two");
         for (k = 0; k < 64; ++k) van_ticker_step();
         check(van_ticker_line()[4] == ' ' && van_ticker_line()[11] == 'E',
               "the full transmission lands on the wire");
         for (k = 0; k < 200; ++k) van_ticker_step();
         check(van_ticker_line()[0] == 0,
               "the wire clears once the transmission expires");
+
+        /* A long transmission - the kind that explains a FAILURE - must reach
+         * the player WHOLE: wrapped onto successive strips, never cut off
+         * mid-sentence the way a 22-character clip used to leave
+         * "THE MEET HAPPENED. WE " on the wire. */
+        {
+            static const char *msg = "THE MEET HAPPENED. WE WERE NOT ON THE WIRE.";
+            u8 skip = 0;
+            int k2, saw_tail = 0;
+            check(van_wrap_take("FIRST LAST NEXT", 10, &skip) == 10 && skip == 11,
+                  "the wrap keeps a complete word at the rightmost column");
+            check(van_wrap_take(msg, 22, &skip) == 21 && skip == 22,
+                  "wrapping breaks on a word boundary, not mid-word");
+            van_init();
+            bw_radio(msg);
+            /* Run the wire long enough to speak every queued strip, watching
+             * for the LAST words of the sentence to appear. */
+            for (k2 = 0; k2 < 3000 && !saw_tail; ++k2) {
+                const char *v = van_ticker_line();
+                if (v[0] == 'W' && v[1] == 'E' && v[2] == 'R' && v[3] == 'E')
+                    saw_tail = 1;          /* "WERE NOT ON THE WIRE." */
+                van_ticker_step();
+            }
+            check(saw_tail,
+                  "a long transmission is queued and spoken to its last word");
+        }
     }
 
     /* --- Front-end audio: menu music + UI SFX ---------------------------- */
@@ -1684,6 +1944,10 @@ static int bw_selftest(void)
         /* Capture path: armed channel, tape rolling through the line. */
         check(wire_load(wb, (u32)n), "wire_load parses a WIRE payload");
         wire_start();
+        check(wire_next_required() == wire_line(0), "cue works before the bug is planted");
+        g_game.objectives[0].flags = OF_HIDDEN | OF_REQUIRED;
+        check(!wire_next_required(), "wire cue keeps secret objectives off the HUD");
+        g_game.objectives[0].flags = OF_REQUIRED;
         check(wire_tape_left() == 30, "the reel starts full");
         check(wire_channel_arm_room(2, 1), "PLANT_BUG arms the room's channel");
         check(!wire_channel_arm_room(2, 1), "a channel arms only once");
@@ -1710,6 +1974,7 @@ static int bw_selftest(void)
               "enough tape across the line captures the evidence");
         check(g_game.objectives[0].state == 1,
               "a wire capture completes its RECORD objective");
+        check(!wire_next_required(), "filed lines leave the wire countdown");
         check(wire_tape_left() == 23,
               "tape burns while REC is on - dead air included");
 
@@ -1788,8 +2053,8 @@ static int bw_selftest(void)
         bench_set_sliders(tg[0], tg[1], tg[2]);
         check(bench_phase() == BP_RESOLVED,
               "settling every band resolves the redaction");
-        check(bench_candidate_count() == 2,
-              "the true word plus the authored decoy stand as candidates");
+        check(bench_candidate_count() == 1,
+              "a CLEAN settle reads the word itself - no decoys to guess between");
         {
             InputIntent inj;
             memset(&inj, 0, sizeof(inj));
@@ -1833,7 +2098,15 @@ static int bw_selftest(void)
         }
         bench_begin();
         bench_debug_targets(tg);
-        bench_set_sliders(tg[0], tg[1], tg[2]);
+        /* One filter left a detent off its mark: the band still resolves, but
+         * the read is only FAIR - the decoy stands beside the truth and the
+         * player can certify the wrong word.  A clean settle would not offer
+         * one, which is exactly the skill the tell now rewards. */
+        bench_set_sliders((u8)((tg[0] + 1u) & 7u), tg[1], tg[2]);
+        check(bench_phase() == BP_RESOLVED,
+              "a band within one detent still resolves");
+        check(bench_candidate_count() == 2,
+              "a FAIR settle leaves the truth and one decoy standing");
         {
             InputIntent inj;
             u8 wrong = (u8)(bench_truth_index() == 0 ? 1 : 0);
@@ -2814,8 +3087,9 @@ static int bw_selftest(void)
               "a freed informant follows the agent, a step behind");
 
         /* Led to the door with the agent: the rescue completes. */
-        for (t = 0; t < 40 && escort_active(); ++t) {
+        for (t = 0; t < 200 && escort_active(); ++t) {
             rk->tx = 3; rk->ty = 8;                  /* on the exit threshold */
+            actors_motion_tick();  /* the informant walks: run his step timer */
             escort_step();
         }
         check(!escort_active() && !escort_lost(),
@@ -2953,7 +3227,7 @@ static int bw_selftest(void)
     check(render_bob_verify() == 0,
           "masked BOB cookie-cuts sprite pixels over the background cleanly");
     check(render_anim_verify() == 0,
-          "BOB walk cycle selects STAND/WALK frames and indexes them correctly");
+          "BOB frames: walk, idle shift, working pose and a body that stays down");
     check(render_facing_verify() == 0,
           "BOB facing folds 8-way heading to 4 sprites and indexes them right");
     check(render_portrait_verify() == 0,
@@ -2972,12 +3246,230 @@ static int bw_selftest(void)
           "van objective tracker ticks done/failed/pending and skips hidden");
     check(render_text_verify() == 0,
           "fast byte-wise text matches the per-pixel reference at all shifts");
+    check(render_dither_verify() == 0,
+          "fast byte-wise dither matches the per-pixel reference (menus no longer crawl)");
+    check(render_campaign_fast_verify() == 0,
+          "case-files selection fast path is pixel-identical to a full repaint");
+    check(render_rect_verify() == 0,
+          "the blitter rect path is pixel-identical to the CPU one");
+
+    /* --- The first-op tutor speaks once, and only on the first op -------- */
+    {
+        int t, said;
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+        campaign_reset();
+        if (mission_load("M01_CERMAK_WAREHOUSE")) {
+            mission_start();
+            van_init();
+            s_tut = 0;
+            g_campaign.selected = 0;
+            for (t = 0; t < 10 * TICKS_PER_SEC; ++t) {
+                g_game.mission_clock++;
+                tutor_step();
+            }
+            said = (s_tut & TUT_WELCOME) && (s_tut & TUT_ORDER);
+            check(said, "the first operation teaches the two basics unprompted");
+            /* A veteran on a later op is never lectured. */
+            s_tut = 0;
+            g_campaign.selected = 4;
+            for (t = 0; t < 10 * TICKS_PER_SEC; ++t) tutor_step();
+            check(s_tut == 0, "later operations say nothing - it teaches once");
+        }
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+    }
+
+    /* --- Routing sweep: EVERY reachable tile, on the hardest maps --------- *
+     * A doorway tile belongs to no room, so the router used to fall back to a
+     * beeline exactly at the threshold - which often points back into the room
+     * just left - and then never re-planned, shuttling forever.  This sweep is
+     * the regression net: order MOVE to every reachable tile and require that
+     * each one either ARRIVES or gives up; none may run forever. */
+    {
+        static const char *maps[3] = { "M01_CERMAK_WAREHOUSE", "M05", "M06" };
+        static u8 *s_sweep_seen;
+        int mi;
+        for (mi = 0; mi < 3; ++mi) {
+            int reach = 0, arrived = 0, gaveup = 0, hung = 0;
+            int sx = 0, sy = 0, x, y;
+            memset(&g_game, 0, sizeof(g_game));
+            g_game.map = s_map_cells;
+            campaign_reset();
+            if (!mission_load(maps[mi])) continue;
+            mission_start();
+            {
+                Actor *rk0 = actor_rookie();
+                if (rk0 == NULL) continue;
+                sx = rk0->tx; sy = rk0->ty;
+            }
+            /* Flood-fill what is genuinely walkable from the spawn, under the
+             * SAME solidity rule the walker obeys - so a room locked by
+             * design (M06's records cage, DOORS: 6 8 locked) is not counted
+             * against the router.  Refusing to walk through a locked door is
+             * the game working. */
+            {
+                static u8 seen[MAP_MAX_CELLS];
+                static u16 q[MAP_MAX_CELLS];
+                int qh = 0, qt = 0;
+                memset(seen, 0, sizeof seen);
+                q[qt++] = (u16)(sy * g_game.map_w + sx);
+                seen[sy * g_game.map_w + sx] = 1;
+                while (qh < qt) {
+                    int c = q[qh++], cx = c % g_game.map_w, cy = c / g_game.map_w;
+                    int d;
+                    for (d = 0; d < 4; ++d) {
+                        int nx = cx + ((d == 0) - (d == 1));
+                        int ny = cy + ((d == 2) - (d == 3));
+                        int ni;
+                        if (nx < 0 || ny < 0 ||
+                            nx >= (int)g_game.map_w || ny >= (int)g_game.map_h) continue;
+                        ni = ny * g_game.map_w + nx;
+                        if (seen[ni] || tile_is_solid(nx, ny)) continue;
+                        seen[ni] = 1;
+                        q[qt++] = (u16)ni;
+                    }
+                }
+                s_sweep_seen = seen;
+            }
+            for (y = 0; y < (int)g_game.map_h; ++y) {
+                for (x = 0; x < (int)g_game.map_w; ++x) {
+                    Actor *rk;
+                    int t, done = 0;
+                    if (tile_is_solid(x, y)) continue;
+                    if (!s_sweep_seen[y * g_game.map_w + x]) continue;
+                    if (x == sx && y == sy) continue;
+                    rk = actor_rookie();
+                    rk->tx = (u8)sx; rk->ty = (u8)sy;
+                    rk->room = room_at(sx, sy);
+                    rk->step_cool = 0; rk->ox = rk->oy = 0;
+                    command_issue(CMD_MOVE, x, y);
+                    if (g_game.rookie.active_cmd != CMD_MOVE) continue;
+                    reach++;
+                    for (t = 0; t < 90 * TICKS_PER_SEC && !done; ++t) {
+                        actors_motion_tick();
+                        command_step();
+                        if (rk->tx == x && rk->ty == y) { arrived++; done = 1; }
+                        else if (g_game.rookie.active_cmd == CMD_NONE) {
+                            gaveup++; done = 1;
+                        }
+                    }
+                    if (!done) hung++;
+                    command_route_reset();
+                    g_game.rookie.active_cmd = CMD_NONE;
+                }
+            }
+            printf("    [%s] reachable %d: arrived %d, gave up %d, HUNG %d\n",
+                   maps[mi], reach, arrived, gaveup, hung);
+            check(hung == 0, "no MOVE order can run forever on this map");
+            check(reach == 0 || arrived * 100 >= reach * 98,
+                  "essentially every walkable tile ordered is actually reached");
+        }
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+    }
+
+    /* --- Cross-room routing: MOVE must actually GET there ---------------- */
+    {
+        Actor *rk;
+        int t, arrived = 0;
+        InputIntent z2;
+        memset(&z2, 0, sizeof z2);
+        z2.hotcmd = CMD_NONE;
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+        campaign_reset();
+        if (mission_load("M01_CERMAK_WAREHOUSE")) {
+            mission_start();
+            rk = actor_rookie();
+            if (rk != NULL) {
+                /* The office ledger tile: a greedy beeline walks into the wall
+                 * between the floor and the office and stops there forever.
+                 * Routed through the room graph he goes via the doorway. */
+                command_issue(CMD_MOVE, 28, 5);
+                for (t = 0; t < 60 * TICKS_PER_SEC && !arrived; ++t) {
+                    g_game.mission_clock++;
+                    actors_motion_tick();
+                    command_step();
+                    if (rk->tx == 28 && rk->ty == 5) arrived = 1;
+                }
+                check(arrived, "MOVE crosses rooms and reaches the office");
+                command_step();          /* the tick that closes it out */
+                check(g_game.rookie.active_cmd == CMD_NONE,
+                      "arriving finishes the order");
+                /* And an unreachable target gives up out loud instead of
+                 * leaving the order live forever. */
+                command_issue(CMD_MOVE, 0, 0);      /* solid map edge */
+                for (t = 0; t < 30 * TICKS_PER_SEC &&
+                            g_game.rookie.active_cmd != CMD_NONE; ++t) {
+                    actors_motion_tick();
+                    command_step();
+                }
+                check(g_game.rookie.active_cmd == CMD_NONE,
+                      "a walk that cannot get there times out instead of hanging");
+            }
+        }
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+    }
+
+    /* --- Walking pace: strides are paced and eased, not teleports --------- */
+    {
+        Actor *rk;
+        int t, steps, from_x;
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+        tilemap_init();
+        /* An open floor to walk on: a bare map is all off-map, i.e. solid. */
+        memset(s_map_cells, 0, sizeof(MapCell) * 40 * 20);
+        tilemap_set(s_map_cells, 40, 20);
+        actors_init();
+        rk = actor_spawn(ACTOR_ROOKIE, 4, 4);
+        check(rk != NULL && actor_step_period(rk) > 1,
+              "an actor has a stride time of more than one tick");
+        /* Ordered straight east: count the tiles entered over 40 ticks. */
+        from_x = rk->tx;
+        steps = 0;
+        for (t = 0; t < 40; ++t) {
+            actors_motion_tick();
+            if (actor_step_toward(rk, 20, 4)) steps++;
+        }
+        check(steps > 0 && steps <= 40 / (int)actor_step_period(rk) + 1,
+              "the agent walks: one tile per stride period, not one per tick");
+        check(rk->tx > from_x && rk->tx < from_x + 40,
+              "40 ticks of walking covers ground, but nothing like 40 tiles");
+        /* The sub-tile offset is parked behind him on a step and eases home. */
+        actors_init();
+        rk = actor_spawn(ACTOR_ROOKIE, 4, 4);
+        rk->step_cool = 0;
+        check(actor_step_toward(rk, 20, 4) && rk->ox != 0,
+              "entering a tile parks the figure on the tile it came from");
+        {
+            s16 first = rk->ox;
+            actors_motion_tick();
+            check(rk->ox > first,
+                  "the sub-tile offset eases home so the stride glides");
+            for (t = 0; t < 40; ++t) actors_motion_tick();
+            check(rk->ox == 0, "the glide settles exactly on the tile");
+        }
+        /* A wounded agent is slower than a clean one. */
+        actors_init();
+        rk = actor_spawn(ACTOR_ROOKIE, 4, 4);
+        {
+            u8 clean = actor_step_period(rk);
+            g_game.rookie.flags |= RKF_INJURED;
+            check(actor_step_period(rk) > clean, "a wounded agent limps");
+            g_game.rookie.flags = 0;
+        }
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+    }
     check(render_bands_verify() == 0,
           "copper bands land per scanline, clear per frame, arm alarm pulse");
     check(render_marker_verify() == 0,
           "order-target crosshair marks live targets and hides when reached");
     check(render_teletype_verify() == 0,
-          "the boot teletype types the brief and slams the directive stamp");
+          "the boot teletype reveals the lead before the final instruction");
     {   /* The clatter gate: the teletype reports "typing" until the text is
          * fully revealed, then stops - so the intro beep can't overrun the
          * message and keep sounding under "PRESS FIRE". */
@@ -3229,6 +3721,195 @@ static int bw_selftest(void)
           g_campaign.results[0] == RESULT_SUCCESS && g_campaign.rookie.xp == 77,
           "campaign save/load round-trips progress + rookie growth");
 
+    /* V16 regression checks exercise real compiled mission records and the
+     * same command, mouse and clock paths as the van. */
+    {
+        InputIntent in;
+        Actor *r;
+        int op, t, notes = 1;
+        memset(&g_game, 0, sizeof(g_game));
+        g_game.map = s_map_cells;
+        campaign_reset();
+        memset(&in, 0, sizeof(in));
+        for (op = 0; op < CAMPAIGN_COUNT; ++op) {
+            if (!mission_load(campaign_mission_id((u8)op)) ||
+                !g_game.intro[0][0] || !g_game.intro[1][0]) notes = 0;
+            for (t = 0; t < g_game.hdr.objective_count; ++t)
+                if (!g_game.caption[t][0]) notes = 0;
+        }
+        check(notes, "all ten case files have leads and named objectives");
+        if (mission_load("M03")) {
+            mission_start();
+            van_init();
+            r = actor_rookie();
+            r->tx = 10; r->ty = 6; r->room = room_at(10, 6);
+            tilemap_reveal(10, 6, 4);
+            check(command_quick(10, 6) == CMD_SEARCH && rookie_suggest() == CMD_HIDE,
+                  "the file is searchable but a nearby guard takes priority in hints");
+            g_game.actors[1].vision_range = 1;
+            check(rookie_suggest() == CMD_SEARCH,
+                  "Sparrow suggests the file once the sightline clears");
+            command_issue(CMD_SEARCH, 10, 6);
+            for (t = 0; t < 160; ++t) command_step();
+            check(!g_game.evidence[0].collected &&
+                  g_game.evidence[1].collected == COLL_CAPTURED &&
+                  !g_game.objectives[0].state && g_game.objectives[3].state == 1 &&
+                  !evidence_at(10, 6) && evidence_at(23, 3) == &g_game.evidence[0],
+                  "Records west file leaves the east contract untouched");
+            r->tx = 13; r->ty = 12; r->room = room_at(13, 12);
+            tilemap_reveal(13, 12, 4);
+            check(command_quick(13, 13) == CMD_SEARCH &&
+                  command_available(CMD_SEARCH) && door_blocks(13, 13),
+                  "an adjacent basement lock is an actionable target");
+            in.click = in.confirm = 1;
+            in.click_x = 270; in.click_y = 189;
+            van_update(&in);
+            for (t = 0; t < 160; ++t) command_step();
+            check(!door_blocks(13, 13), "panel SEARCH opens a lock from the floor");
+        } else check(0, "load Municipal Records");
+        if (mission_load("M08")) {
+            mission_start();
+            van_init();
+            r = actor_rookie();
+            r->tx = 3; r->ty = 3; r->room = room_at(3, 3);
+            tilemap_reveal(3, 3, 4);
+            check(command_quick(3, 3) == CMD_PLANT_BUG,
+                  "the head table accepts a bug outside an office");
+            command_issue(CMD_PLANT_BUG, 3, 3);
+            for (t = 0; t < 180; ++t) command_step();
+            check(wire_channel(0)->state == WS_LIVE && !command_available(CMD_PLANT_BUG),
+                  "the ballroom channel goes live exactly once");
+            in.click_x = 230; in.click_y = 69;
+            van_update(&in);
+            in.click_x = 210; in.click_y = 80;
+            van_update(&in);
+            in.click_x = 205; in.click_y = 130;
+            van_update(&in);
+            check(wire_monitored() == 1 && wire_recording() &&
+                  g_game.rookie.active_cmd == CMD_NONE,
+                  "C2 and REC clicks work without an accidental move");
+            wire_sweep_begin(wire_channel(1)->room, 8);
+            for (t = 0; t < 3 * TICKS_PER_SEC; ++t) wire_step();
+            wire_toggle_power(1);
+            for (t = 0; t < 5 * TICKS_PER_SEC; ++t) wire_step();
+            check(!wire_sweep_active() && !wire_channel(1)->burned,
+                  "a handler can react to a sweep warning and save the channel");
+            wire_select_channel(0);
+            g_game.mission_clock = 250 * TICKS_PER_SEC;
+            for (t = 0; t < 13 * TICKS_PER_SEC; ++t) {
+                wire_step();
+                g_game.mission_clock++;
+            }
+            check(g_game.objectives[4].state == 1 && g_game.evidence[2].collected,
+                  "a planted ballroom bug can capture the toast before the annex");
+        } else check(0, "load the fundraiser");
+        if (mission_load("M07")) {
+            mission_start();
+            objective_complete(OBJ_EXTRACT, g_game.rookie_id);
+            check(!g_game.objectives[0].state && g_game.objectives[1].state == 1,
+                  "Sparrow leaving alone does not rescue Deacon");
+            vanheat_add(255); vanheat_step();
+            in.click = in.confirm = 1; in.click_x = 260; in.click_y = 90;
+            tick_van(&in);
+            check(vanheat_made() && g_game.mission_clock == 0,
+                  "a stray panel click cannot choose relocation or spend mission time");
+            in.click_x = 100; in.click_y = 98;
+            tick_van(&in);
+            check(!vanheat_made() && !vanheat_blackout(),
+                  "clicking HOLD at maximum heat cannot loop the modal");
+        } else check(0, "load the rescue");
+        if (mission_load("M01")) {
+            WireLine *line;
+            Evidence *ev;
+            int before;
+            mission_start();
+            van_init();
+            g_game.state = GS_VAN;
+            memset(&in, 0, sizeof(in));
+            in.rush_key = 1;
+            tick_van(&in);
+            check(g_game.mission_clock == 4 && (g_game.flags & GF_RUSH),
+                  "quiet watch runs four world steps per input tick");
+            in.rush_key = 0;
+            wire_channel_arm_room(2, 1);
+            g_game.mission_clock = 145 * TICKS_PER_SEC - 2;
+            tick_van(&in);
+            check(g_game.mission_clock == 145 * TICKS_PER_SEC &&
+                  !(g_game.flags & GF_RUSH) && wire_traffic() == 1,
+                  "quiet watch stops on the very first tick of speech");
+            g_game.mission_clock = 265 * TICKS_PER_SEC;
+            line = wire_line(2);
+            ev = evidence_get(line->elem);
+            before = ev->reliability;
+            wire_toggle_rec();
+            for (t = 0; t < wire_goal(line); ++t) {
+                wire_step();
+                g_game.mission_clock++;
+            }
+            wire_mark(); wire_mark();
+            check(line->captured && ev->reliability == before + 20,
+                  "mark after FILED applies the reliability bonus once");
+            r = actor_rookie();
+            r->tx = 28; r->ty = 4; r->room = room_at(28, 4);
+            tilemap_reveal(28, 4, 4);
+            check(command_quick(27, 3) == CMD_PHOTO, "a visible suspect offers a shot");
+            command_issue(CMD_PHOTO, 27, 3);
+            for (t = 0; t < 100; ++t) command_step();
+            check(g_game.objectives[2].state == 1 && !command_available(CMD_PHOTO),
+                  "duplicate shots of Malone cannot inflate the case");
+            memset(&in, 0, sizeof(in));
+            in.click = in.confirm = 1; in.click_x = 55; in.click_y = 171;
+            before = g_game.mission_clock;
+            tick_van(&in);
+            check((g_game.flags & GF_PAUSED) && g_game.mission_clock == before,
+                  "clicking the checklist holds time and the recorder");
+        } else check(0, "load Cermak");
+    }
+
+    /* Run Cermak from deployment to the Bench with live guards and no
+     * repositioning, clock jumps or RNG overrides. The radar gives a long
+     * route, the order panel handles the office, then C1 carries the case. */
+    {
+        int t, i = 0;
+        InputIntent input;
+        static const struct { int at, x, y; } clicks[] = {
+            {0, 144 + 27, 12 + 4}, {9, 201, 200}, {15, 268, 200},
+            {20, 144 + 14, 12 + 20}, {265, 210, 80}, {288, 210, 80},
+            {289, 144 + 14, 12 + 21}
+        };
+        campaign_reset();
+        if (mission_load("M01")) {
+            mission_start();
+            van_init();
+            g_game.state = GS_VAN;
+            for (t = 0; t < 310 * TICKS_PER_SEC && g_game.state == GS_VAN; ++t) {
+                memset(&input, 0, sizeof(input));
+                if (vanheat_made()) input.cancel = 1;
+                else if (i < (int)(sizeof(clicks)/sizeof(clicks[0])) &&
+                         t >= clicks[i].at * TICKS_PER_SEC) {
+                    input.click = input.confirm = 1;
+                    input.click_x = (u16)clicks[i].x;
+                    input.click_y = (u8)clicks[i].y;
+                    i++;
+                }
+                tick_van(&input);
+            }
+            check(g_game.result == RESULT_SUCCESS && g_game.state == GS_BENCH,
+                  "Cermak plays through from radar clicks to clean extraction and Bench");
+        } else check(0, "load the Cermak playthrough");
+    }
+
+    /* --- baked text/portrait parity (last: it loads a mission of its own) - */
+    check(bw_bake_verify() == 0,
+          "the baked van frame is byte-identical to a fully live one");
+    check(bw_badblob_verify() == 0,
+          "truncated and count-inflated BWADs never leave a count past its table");
+    frontend_art_load();
+    check(bw_textfit_verify() == 0,
+          "no static screen clips a label against the screen edge");
+    check(bw_gallery_verify() == 0,
+          "layout of ten live briefings, menus, reports, outcomes and mission HUDs");
+
     printf("self-test %s (%d failure(s))\n",
            s_test_fail ? "FAILED" : "PASSED", s_test_fail);
     return s_test_fail ? 1 : 0;
@@ -3276,22 +3957,22 @@ static int bw_screenshot(void)
     for (i = 0; i < 6; ++i) {
         ai_rookie_step();        /* reveals fog + centres the camera */
     }
+    command_issue(CMD_PLANT_BUG, 28, 4);
+    for (i = 0; i < 180 && g_game.rookie.active_cmd != CMD_NONE; ++i)
+        command_step();
     command_issue(CMD_PHOTO, 27, 3);
-    for (i = 0; i < 60; ++i) {
+    for (i = 0; i < 90; ++i) {
         command_step();
         ai_rookie_step();
-        if (g_game.rookie.active_cmd == CMD_NONE && i < 40) {
-            command_issue(CMD_PHOTO, 27, 3);   /* re-issue past a hesitation */
-        }
+        if (g_game.rookie.active_cmd == CMD_NONE) break;
     }
     /* Stage the wire for the frame: office bug live, the fixtures line on
      * the air, tape rolling - the console shows a real mid-meet moment. */
     {
-        Actor *rk2 = actor_rookie();
-        wire_channel_arm_room(rk2 != NULL ? rk2->room : 2, 1);
-        g_game.mission_clock = (u16)(505u * TICKS_PER_SEC);
+        g_game.rookie.last_suggest = rookie_suggest();
+        g_game.mission_clock = (u16)(274u * TICKS_PER_SEC);
         wire_toggle_rec();
-        for (i = 0; i < 60; ++i) {
+        for (i = 0; i < 10 * TICKS_PER_SEC; ++i) {
             g_game.mission_clock++;
             wire_step();
         }
@@ -3302,6 +3983,10 @@ static int bw_screenshot(void)
     render_begin_frame();
     van_render();
     render_screenshot("build/van.ppm");
+    g_game.flags |= GF_PAUSED;
+    render_begin_frame();
+    van_render();
+    render_screenshot("build/hold.ppm");
     printf("screenshot written: build/van.ppm "
            "(clock=%us alarm=%u stress=%u ev=%u)\n",
            (unsigned)(g_game.mission_clock / TICKS_PER_SEC),
@@ -3377,6 +4062,362 @@ static int bw_screenshot_club(void)
     printf("club screenshot written: build/club.ppm (clock=%us ev=%u)\n",
            (unsigned)(g_game.mission_clock / TICKS_PER_SEC),
            (unsigned)g_game.evidence_score);
+    render_shutdown();
+    audio_shutdown();
+    input_shutdown();
+    return 0;
+}
+
+/*
+ * bw_perfvan - the van screen's per-tick draw census.
+ *
+ * Every previous round of optimisation on this engine reasoned about cost
+ * with an estimated constant ("20-30 cycles a plane byte"), and the 68000
+ * output says 60-110.  A three-fold error in that constant is exactly enough
+ * to make a hot path look like it fits when it does not, which is why the
+ * work kept stopping one step early.  So the constant stops being the thing
+ * we argue about: this drives real van ticks through the real compositor and
+ * prints what the frame ACTUALLY did.
+ *
+ * The 68000 costs below are per-unit measurements, not guesses: a plane-byte
+ * read-modify-write against chip RAM is budgeted at 80 cycles (the midpoint
+ * of the 60-110 range the disassembly shows for these loops), and a tick on a
+ * 7.09 MHz 68000 at the 25 Hz logic rate is 283,600 cycles.
+ */
+/* bw_bake_verify - the baked-text/portrait parity check.
+ *
+ * Caching what a frame drew last time is only safe if the cached frame is the
+ * frame the uncached path would have produced.  So compose the same van tick
+ * twice: once with baking off (every slot drawn live, chrome untouched) and
+ * once with it on, and require the two frames to be identical to the byte.
+ *
+ * This is the same discipline as render_rect_verify and render_blit_verify:
+ * an independent reference, not an assertion that the fast path "looks fine".
+ * It runs inside make test, so a bake that forgets to erase its predecessor -
+ * the failure mode a cache actually has - fails the build.
+ */
+static u8 s_bake_ref[SCREEN_H * BYTES_PER_ROW * BPLANES];
+
+/* bw_textfit_verify - no screen may ship a label that runs off the edge.
+ *
+ * Three of these were sitting in the shipped build - a 19-glyph string at
+ * x=184 on the controls card whose "CHAN" read as "CH", and two more - and
+ * each was found by a human squinting at a screenshot.  That does not scale
+ * and it does not hold: the next one lands the next time a string grows.
+ *
+ * pl_text now counts every glyph the screen edge clips, so the whole class is
+ * one assertion.  A clipped SPACE is ignored (harmless trailing padding); a
+ * clipped letter is a label that outgrew its box, which is a bug.
+ */
+static int gallery_page(const char *name, int index, int check_overlap)
+{
+    u32 stats[6];
+    int pairs = check_overlap ? render_text_overlaps() : 0;
+    render_perf_get(stats);
+    render_perf_reset();
+    if (stats[5] || pairs) {
+        printf("  layout: %s %d, %lu clips, %d overlaps\\n",
+               name, index, (unsigned long)stats[5], pairs);
+        return 1;
+    }
+    return 0;
+}
+
+/* Exercise the variable-length content in the same compositor as the disk.
+ * The van has intentional ticker/hold overlays, so only check clipping there. */
+static int bw_gallery_verify(void)
+{
+    extern int bw_verbose_layout;
+    int i, fails = 0;
+    g_game.map = s_map_cells;
+    render_init();
+    tilemap_init();
+    campaign_reset();
+    bw_verbose_layout = 1;
+    g_campaign.unlocked = CAMPAIGN_COUNT;
+    g_campaign.rookie.xp = 255;
+    for (i = 0; i < DIFF_COUNT; ++i) {
+        difficulty_set((u8)i);
+        render_perf_reset();
+        render_begin_frame();
+        render_campaign();
+        fails += gallery_page("campaign", i, 1);
+        render_skill();
+        fails += gallery_page("clearance", i, 1);
+    }
+    difficulty_set(DIFF_DETECTIVE);
+    for (i = 0; i < NUM_COUNTS; ++i) {
+        render_caseboard((u8)i);
+        fails += gallery_page("board", i, 1);
+    }
+    render_dossier();
+    fails += gallery_page("dossier", 0, 1);
+    for (i = 0; i < CAMPAIGN_COUNT; ++i) {
+        g_campaign.selected = (u8)i;
+        if (!mission_load(campaign_mission_id((u8)i))) { fails++; continue; }
+        render_perf_reset();
+        render_begin_frame();
+        render_static_screen(SCREEN_BRIEF);
+        fails += gallery_page("briefing", i+1, 1);
+        mission_start();
+        van_init();
+        van_enter();
+        render_perf_reset();
+        render_begin_frame();
+        van_render();
+        fails += gallery_page("van", i+1, 0);
+        render_begin_frame();
+        render_debrief();
+        fails += gallery_page("report", i+1, 1);
+    }
+    for (i = FAIL_AGENT_DOWN; i <= FAIL_ESCORT_LOST; ++i) {
+        g_game.fail_reason = (u8)i;
+        render_begin_frame();
+        render_static_screen(SCREEN_DEFEAT);
+        fails += gallery_page("failure", i, 1);
+    }
+    g_campaign.cflags = CF_REEL_SECURED | CF_PRESS_CONTACT;
+    for (i = 0; i < FINAL_CHOICE_COUNT; ++i) {
+        render_begin_frame();
+        render_final_choice((u8)i);
+        fails += gallery_page("final choice", i, 1);
+        endings_set_choice((u8)i);
+        render_static_screen(SCREEN_ENDING);
+        fails += gallery_page("ending", i, 1);
+    }
+    bw_verbose_layout = 0;
+    return fails;
+}
+
+static int bw_textfit_verify(void)
+{
+    static const struct { StaticScreen s; const char *name; } k_screens[] = {
+        { SCREEN_TITLE,    "title"    }, { SCREEN_BRIEF,   "brief"   },
+        { SCREEN_DEBRIEF,  "debrief"  }, { SCREEN_ENDING,  "ending"  },
+        { SCREEN_DEFEAT,   "defeat"   }, { SCREEN_CONTROLS,"controls"},
+        { SCREEN_CODE,     "code"     }, { SCREEN_INTRO,   "intro"   }
+    };
+    extern int bw_verbose_layout;
+    u32 c[6];
+    int i, fails = 0;
+    bw_verbose_layout = 1;
+    for (i = 0; i < (int)(sizeof k_screens / sizeof k_screens[0]); ++i) {
+        render_perf_reset();
+        render_static_screen(k_screens[i].s);
+        render_perf_get(c);
+        if (c[5] != 0) {
+            printf("  text fit: %s clips %lu glyph(s) at the screen edge\n",
+                   k_screens[i].name, (unsigned long)c[5]);
+            fails++;
+        }
+        {   /* ...and no two labels may land on top of each other */
+            int ov = render_text_overlaps();
+            if (ov != 0) {
+                printf("  text fit: %s has %d overlapping label pair(s)\n",
+                       k_screens[i].name, ov);
+                fails++;
+            }
+        }
+    }
+    bw_verbose_layout = 0;
+    return fails;
+}
+
+/* bw_badblob_verify - drive malformed BWADs through the real loader.
+ *
+ * The game reads its content off a floppy, and a floppy from 1989 is a hostile
+ * input whether or not anyone is being hostile: bit rot, a half-written disk, a
+ * bad drive.  Every count in the container used to be taken on trust, so the
+ * question "what does this do with a corrupt disk?" had never been asked of the
+ * code, only of the format doc.
+ *
+ * Two mutation families over a real, valid mission:
+ *   TRUNCATION   the file cut short at a spread of lengths - every parser must
+ *                stop at the data that is actually there.
+ *   COUNT INFLATION  every byte that could be a record count set to 255 - no
+ *                header count may come out above its table size.
+ *
+ * The invariant checked after each is the one that was actually violated: the
+ * header counts drive unguarded `for (i = 0; i < count; ++i)` loops over fixed
+ * arrays all over the engine, so a count over its cap IS the out-of-bounds
+ * read.  Run under -fsanitize=address to also catch the reads during parsing.
+ */
+static u8 s_blob[131072];
+
+static int bw_badblob_verify(void)
+{
+    long n, cut;
+    u32 i;
+    int fails = 0;
+    FILE *f = fopen("build/m01_cermak.bwad", "rb");
+    /* No silent skip.  A test that quietly does nothing when its input is
+     * missing reports green while checking nothing, which is worse than a
+     * failure because nobody investigates it.  `make test` builds the
+     * missions, so absence here is a real problem. */
+    if (f == NULL) {
+        printf("  bad-blob fuzz: no compiled mission - run 'make missions'\n");
+        return 1;
+    }
+    n = (long)fread(s_blob, 1, sizeof s_blob, f);
+    fclose(f);
+    if (n < 32) {
+        printf("  bad-blob fuzz: build/m01_cermak.bwad is truncated (%ld B)\n", n);
+        return 1;
+    }
+
+#define BADBLOB_CHECK()                                                     \
+    do {                                                                    \
+        if (g_game.hdr.actor_count     > MAX_ACTORS     ||                  \
+            g_game.hdr.objective_count > MAX_OBJECTIVES ||                  \
+            g_game.hdr.event_count     > MAX_EVENTS     ||                  \
+            g_game.hdr.evidence_count  > MAX_EVIDENCE   ||                  \
+            g_game.hdr.route_count     > MAX_ROUTES     ||                  \
+            g_game.hdr.room_count      > MAX_ROOMS) fails++;                \
+    } while (0)
+
+    for (cut = 0; cut < n; cut += (n / 64) + 1) {   /* truncated at 64 points */
+        mission_parse_blob(s_blob, cut);
+        BADBLOB_CHECK();
+    }
+
+    for (i = 8; i + 16 <= (u32)n; i += 16) {   /* every directory entry's count */
+        u8 save;
+        u32 off = ((u32)s_blob[i + 4] << 24) | ((u32)s_blob[i + 5] << 16) |
+                  ((u32)s_blob[i + 6] << 8)  |  (u32)s_blob[i + 7];
+        if (off >= (u32)n) continue;
+        save = s_blob[off];
+        s_blob[off] = 255;                    /* "this chunk holds 255 records" */
+        mission_parse_blob(s_blob, n);
+        BADBLOB_CHECK();
+        s_blob[off] = save;
+    }
+
+    s_blob[6] = 0xFF; s_blob[7] = 0xFF;       /* 65535 directory entries */
+    if (mission_parse_blob(s_blob, n)) fails++;   /* must be refused outright */
+    BADBLOB_CHECK();
+#undef BADBLOB_CHECK
+    return fails;
+}
+
+static int bw_bake_verify(void)
+{
+    u32 n, i;
+    const u8 *live;
+    int diffs = 0;
+
+    g_game.map = s_map_cells;
+    render_init();
+    tilemap_init();
+    campaign_reset();
+    g_game.flags = 0;
+    if (!mission_load("M01")) {
+        /* Not a parity failure - there is nothing to compare.  Say so, or the
+         * next person spends an hour looking for a cache bug that isn't there
+         * (which is exactly what the "BWAD not found" CI run looked like). */
+        printf("  bake parity: no compiled mission - run 'make missions'\n");
+        return 1;
+    }
+    g_game.state = GS_VAN;
+    mission_start();
+    van_init();
+    if (actor_rookie() != NULL) wire_channel_arm_room(actor_rookie()->room, 1);
+    for (i = 0; i < 30; ++i) {         /* reach a steady, non-trivial frame */
+        g_game.mission_clock++;
+        wire_step(); command_step(); ai_rookie_step(); actors_motion_tick();
+    }
+
+    /* Both passes compose the SAME number of frames from the same LFSR seed:
+     * the CRT snow and the ticker advance per frame, so an unequal number of
+     * passes would compare animation rather than the cache. */
+    render_bake_set_enabled(0);
+    render_anim_reset();               /* BOB walk phase back to frame 0 */
+    render_load_chrome();              /* chrome with no baked text in it */
+    render_begin_frame(); van_render();
+    render_begin_frame(); van_render();
+    n = render_frame_size();
+    if (n > sizeof s_bake_ref) return 1;
+    live = (const u8 *)render_frame_ptr();
+    for (i = 0; i < n; ++i) s_bake_ref[i] = live[i];
+
+    render_bake_set_enabled(1);
+    render_anim_reset();
+    render_load_chrome();
+    render_begin_frame(); van_render();  /* first frame: every slot bakes  */
+    render_begin_frame(); van_render();  /* second: every slot should skip */
+    live = (const u8 *)render_frame_ptr();
+    {   /* On failure, say WHERE: a cache bug is a rectangle, and knowing
+         * which one turns a day of bisecting into a glance. */
+        int x0 = 9999, y0 = 9999, x1 = -1, y1 = -1;
+        for (i = 0; i < n; ++i) {
+            int y, rem, x;
+            if (live[i] == s_bake_ref[i]) continue;
+            diffs++;
+            y = (int)(i / (BYTES_PER_ROW * BPLANES));
+            rem = (int)(i % (BYTES_PER_ROW * BPLANES));
+            x = (rem % BYTES_PER_ROW) * 8;
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
+        }
+        if (diffs) {
+            printf("  bake parity: %d differing plane bytes, "
+                   "bbox x %d..%d  y %d..%d\n", diffs, x0, x1 + 7, y0, y1);
+        }
+    }
+    return diffs;
+}
+
+static int bw_perfvan(void)
+{
+    u32 c[6], budget = 283600u;
+    int i;
+    g_game.map = s_map_cells;
+    render_init();
+    audio_init();
+    input_init();
+    tilemap_init();
+    campaign_reset();
+    g_game.flags = 0;
+    if (!mission_load("M01")) {
+        printf("perfvan: mission load failed (run 'make missions')\n");
+        return 1;
+    }
+    g_game.state = GS_VAN;
+    mission_start();
+    van_init();
+    van_enter();
+    if (actor_rookie() != NULL) wire_channel_arm_room(actor_rookie()->room, 1);
+
+    /* Warm up: let the ticker, the wire and the panels reach steady state, and
+     * let the portrait bake settle, so we measure the STEADY tick rather than
+     * the first-frame one (which legitimately draws everything once). */
+    for (i = 0; i < 40; ++i) {
+        g_game.mission_clock++;
+        wire_step(); command_step(); ai_rookie_step(); actors_motion_tick();
+        render_begin_frame();
+        van_render();
+    }
+
+    render_perf_reset();
+    for (i = 0; i < 25; ++i) {          /* one second of play at 25 Hz */
+        g_game.mission_clock++;
+        wire_step(); command_step(); ai_rookie_step(); actors_motion_tick();
+        render_begin_frame();
+        van_render();
+    }
+    render_perf_get(c);
+
+    printf("== van draw census (steady state, per tick, M01) ==\n");
+    printf("  glyphs drawn        %8.1f  (%.1f unaligned)\n",
+           c[0] / 25.0, c[1] / 25.0);
+    printf("  glyph rows written  %8.1f\n", c[2] / 25.0);
+    printf("  chunky pixels       %8.1f  (portraits + icons)\n", c[3] / 25.0);
+    printf("  plane-byte RMWs     %8.1f\n", c[4] / 25.0);
+    printf("  -> at 80 cyc/RMW    %8lu cycles = %.0f%% of the %lu-cycle tick\n",
+           (unsigned long)(c[4] / 25 * 80),
+           100.0 * (c[4] / 25.0 * 80.0) / (double)budget,
+           (unsigned long)budget);
     render_shutdown();
     audio_shutdown();
     input_shutdown();
@@ -3488,7 +4529,7 @@ static int bw_screenshot_union(void)
     for (i = 0; i < 6; ++i) ai_rookie_step();
 
     /* Monitor the body wire (CH-1) and hold tape on the payoff line (130-165 s:
-     * "ROAN: SAME SPLIT AS ~CICERO~...") long enough to land the capture. */
+     * "ROAN: SAME CUT AS ~CICERO~...") long enough to land the capture. */
     wire_select_channel(0);
     g_game.mission_clock = (u16)(135u * TICKS_PER_SEC);   /* inside 120..150 s */
     wire_toggle_rec();
@@ -3905,7 +4946,7 @@ static int bw_screenshot_bench(void)
     mission_start();
     van_init();
     wire_channel_arm_room(2, 1);              /* the office bug, planted clean */
-    g_game.mission_clock = (u16)(500u * TICKS_PER_SEC);
+    g_game.mission_clock = (u16)(265u * TICKS_PER_SEC);
     wire_toggle_rec();
     for (i = 0; i < 26 * TICKS_PER_SEC; ++i) {
         g_game.mission_clock++;
@@ -3973,6 +5014,130 @@ static int bw_screenshot_action(void)
     input_shutdown();
     return 0;
 }
+
+/* ========================================================================= *
+ * FRAME RECORDER  (marketing capture)
+ *
+ * Dumps a scene as a numbered PPM sequence (build/rec/<scene>_NNNN.ppm), one
+ * file per engine frame, driving the REAL engine - the same portable
+ * renderer that draws the Amiga, so every frame is pixel-exact with the
+ * hardware.  ffmpeg turns the sequence into an MP4 / GIF (see the Makefile
+ * 'video' target).  Scenes: title, casefiles, mission.
+ * ========================================================================= */
+#ifdef TARGET_HOST
+static void rec_frame(const char *dir, const char *scene, int f)
+{
+    char path[128];
+    int i = 0, j = 0;
+    while (dir[i]) { path[j++] = dir[i++]; }
+    path[j++] = '/'; i = 0;
+    while (scene[i]) { path[j++] = scene[i++]; }
+    path[j++] = '_';
+    path[j++] = (char)('0' + (f / 1000) % 10);
+    path[j++] = (char)('0' + (f / 100) % 10);
+    path[j++] = (char)('0' + (f / 10) % 10);
+    path[j++] = (char)('0' + f % 10);
+    path[j++] = '.'; path[j++] = 'p'; path[j++] = 'p'; path[j++] = 'm';
+    path[j] = 0;
+    render_screenshot(path);
+}
+
+static int bw_record(const char *scene, const char *dir, int frames)
+{
+    int f;
+    InputIntent z;
+    memset(&z, 0, sizeof z);
+    z.hotcmd = CMD_NONE;
+    g_game.map = s_map_cells;
+    render_init();
+    audio_init();
+    input_init();
+    tilemap_init();
+
+    if (strcmp(scene, "title") == 0) {
+        if (frames <= 0) frames = 120;
+        for (f = 0; f < frames; ++f) {
+            render_static_screen(SCREEN_TITLE);
+            rec_frame(dir, scene, f);
+        }
+    } else if (strcmp(scene, "intro") == 0) {
+        if (frames <= 0) frames = 260;
+        for (f = 0; f < frames; ++f) {
+            render_static_screen(SCREEN_INTRO);
+            rec_frame(dir, scene, f);
+        }
+    } else if (strcmp(scene, "casefiles") == 0) {
+        /* A rich board: ten unlocked ops with a spread of verdicts, and the
+         * cursor walking the list the way a player browses it. */
+        campaign_reset();
+        g_campaign.unlocked = CAMPAIGN_COUNT;
+        g_campaign.results[0] = RESULT_SUCCESS;
+        g_campaign.results[1] = RESULT_PARTIAL;
+        g_campaign.results[2] = RESULT_SUCCESS;
+        g_campaign.results[3] = RESULT_FAIL;
+        g_campaign.results[4] = RESULT_SUCCESS;
+        g_campaign.rookie.nerve = 140; g_campaign.rookie.stealth = 170;
+        g_campaign.rookie.trust = 190; g_campaign.rookie.xp = 200;
+        if (frames <= 0) frames = 150;
+        for (f = 0; f < frames; ++f) {
+            /* step the cursor every 11 frames: 0->9 and back, a browse */
+            if (f > 0 && (f % 11) == 0) {
+                int period = 2 * (CAMPAIGN_COUNT - 1);
+                int t = (f / 11) % period;
+                g_campaign.selected =
+                    (u8)(t < CAMPAIGN_COUNT ? t : period - t);
+            }
+            render_begin_frame();
+            render_campaign();
+            render_end_frame();
+            rec_frame(dir, scene, f);
+        }
+    } else if (strcmp(scene, "mission") == 0) {
+        Actor *rk;
+        campaign_reset();
+        g_game.flags = 0;
+        if (!mission_load("M01_CERMAK_WAREHOUSE")) return 1;
+        g_game.state = GS_VAN;
+        mission_start();
+        van_init();
+        van_enter();
+        rk = actor_rookie();
+        if (rk != NULL) {
+            tilemap_reveal(rk->tx, rk->ty, 5);
+            camera_center_on(rk->tx, rk->ty);
+            /* send him somewhere worth watching: the meet, if the map has one,
+             * else a walk east across the floor */
+            command_issue(CMD_MOVE, rk->tx + 6, rk->ty);
+        }
+        if (frames <= 0) frames = 150;
+        for (f = 0; f < frames; ++f) {
+            /* re-issue a fresh MOVE when the last one finishes, so he keeps
+             * walking the floor for the length of the clip */
+            if (rk != NULL && f > 0 && (f % 40) == 0) {
+                int nx = rk->tx + ((f / 40) & 1 ? -6 : 6);
+                command_issue(CMD_MOVE, nx, rk->ty);
+            }
+            tick_van(&z);
+            if (g_game.state != GS_VAN && g_game.state != GS_ACTION) break;
+            camera_step();
+            if (rk != NULL) camera_center_on(rk->tx, rk->ty);
+            render_begin_frame();
+            van_render();
+            render_end_frame();
+            rec_frame(dir, scene, f);
+        }
+    } else {
+        printf("unknown scene '%s' (title|intro|casefiles|mission)\n", scene);
+        render_shutdown(); audio_shutdown(); input_shutdown();
+        return 1;
+    }
+    printf("recorded %s -> %s/%s_*.ppm\n", scene, dir, scene);
+    render_shutdown();
+    audio_shutdown();
+    input_shutdown();
+    return 0;
+}
+#endif /* TARGET_HOST */
 
 /*
  * bw_screenshot_debrief - stage a resolved case (photo + bug secured clean, the
@@ -4414,10 +5579,23 @@ static int bw_screenshot_controls(void)
  * that - the memory below the stack is the CLI process's own structures,
  * and the machine warm-reboots seconds later.  The host has megabytes of
  * stack, which is why no test ever saw it. */
+#ifdef BW_REPLAY
+#include "../tools/playthrough.h"
+#endif
+
 static int bw_game_main(void)
 {
-    boot();
+#ifdef BW_REPLAY
 #ifdef TARGET_HOST
+    remove("build/replay.sav");
+#else
+    remove("RAM:blackwire-replay.sav");
+#endif
+#endif
+    boot();
+#ifdef BW_REPLAY
+    return replay_run();
+#elif defined(TARGET_HOST)
     /* The host build has no real input/timing; run a bounded number of frames
      * so the skeleton demonstrably executes the loop, then exit cleanly. */
     bw_run(8);
@@ -4438,6 +5616,7 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "selftest") == 0) {
         return bw_selftest();
     }
+    frontend_art_load();
     if (argc > 1 && strcmp(argv[1], "screenshot") == 0) {
         return bw_screenshot();
     }
@@ -4458,6 +5637,9 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "gunfire") == 0) {
         return bw_screenshot_gunfire();
+    }
+    if (argc > 1 && strcmp(argv[1], "perfvan") == 0) {
+        return bw_perfvan();
     }
     if (argc > 1 && strcmp(argv[1], "club") == 0) {
         return bw_screenshot_club();
@@ -4507,6 +5689,12 @@ int main(int argc, char **argv)
         int frames = (argc > 2) ? atoi(argv[2]) : 20;
         const char *out = (argc > 3) ? argv[3] : "build/title.ppm";
         return bw_screenshot_title(frames, out);
+    }
+    if (argc > 1 && strcmp(argv[1], "record") == 0) {
+        const char *scene = (argc > 2) ? argv[2] : "title";
+        const char *dir   = (argc > 3) ? argv[3] : "build/rec";
+        int frames        = (argc > 4) ? atoi(argv[4]) : 0;
+        return bw_record(scene, dir, frames);
     }
     if (argc > 1 && strcmp(argv[1], "brief") == 0) {
         return bw_screenshot_brief();

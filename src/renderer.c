@@ -32,6 +32,7 @@
 #include "actors.h"
 #include "ui_van.h"
 #include "commands.h"
+#include "door.h"
 #include "evidence.h"
 #include "mission.h"
 #include "endings.h"
@@ -40,9 +41,14 @@
 
 /* The in-game 16-colour noir palette ($0RGB).  Mirrors docs/04_ASSETS.md and
  * the bwmission PALETTE table. */
+/* Slot 14 was 0x556 - one green step from slot 4's 0x566, two near-identical
+ * cool greys in a sixteen-colour palette that had NO warm skin highlight at
+ * all.  It carries that highlight now (0xfa7), which is what lets a face be
+ * modelled instead of dithered from tan straight to cold blue-white; the
+ * handful of labels drawn in 14 read as warm amber, which suits the van. */
 static const u16 s_palette_ingame[NUM_COLORS] = {
-    0x0000, 0x0111, 0x0222, 0x0344, 0x0566, 0x0788, 0x0120, 0x0250,
-    0x0481, 0x0530, 0x0a72, 0x0700, 0x0b20, 0x0320, 0x0556, 0x0abc
+    0x0000, 0x0112, 0x0124, 0x0246, 0x0579, 0x0abc, 0x0143, 0x03a9,
+    0x07fc, 0x0a54, 0x0fd6, 0x0a23, 0x0f54, 0x0522, 0x0fa7, 0x0eff
 };
 
 static u16 s_pal[32];
@@ -56,11 +62,17 @@ static u8  s_pal_count;
 static u8 s_game_fade = 16;
 
 /* Scale one $0RGB colour by the fade level (level/16 per channel). */
+/* Scale a $0RGB colour by level/16.  UNSIGNED shift, not a divide: C's
+ * integer promotion made these three signed divisions, and vbcc emits a
+ * __divs subroutine call for each one - 3 calls per colour, and
+ * render_end_frame ran this 24 times a frame (16 palette entries + 8 copper
+ * bands).  A shift is exact here (every operand is a 4-bit nibble times a
+ * level of at most 16) and identical in result. */
 static u16 fade_rgb(u16 rgb, u8 level)
 {
-    u16 r = (u16)((((rgb >> 8) & 0xF) * level) / 16);
-    u16 g = (u16)((((rgb >> 4) & 0xF) * level) / 16);
-    u16 b = (u16)((((rgb)      & 0xF) * level) / 16);
+    u16 r = (u16)((u16)(((u16)(rgb >> 8) & 0xFu) * (u16)level) >> 4);
+    u16 g = (u16)((u16)(((u16)(rgb >> 4) & 0xFu) * (u16)level) >> 4);
+    u16 b = (u16)((u16)(((u16)(rgb)      & 0xFu) * (u16)level) >> 4);
     return (u16)((r << 8) | (g << 4) | b);
 }
 
@@ -124,7 +136,11 @@ void render_set_icons(const void *icons, u8 count)
 
 #define SPRITE_BYTES  160               /* 128 planar colour + 32 mask */
 #define SPRITE_DIRS   4                 /* facing: S, N, E, W          */
-#define SPRITE_FRAMES 3                 /* STAND, WALK1, WALK2         */
+#define SPRITE_FRAMES 6                 /* see BOB_* below             */
+/* Frame order in the bank (tools/gensprites.py).  The three walk frames used
+ * to be the whole bank: the five verbs the game is about had no animation at
+ * all, and dead actors were skipped by the renderer so bodies vanished. */
+enum { BOB_STAND, BOB_WALK1, BOB_WALK2, BOB_WORK1, BOB_WORK2, BOB_DOWN };
 #define SPRITE_BASE_TYPES 7             /* NONE..WITNESS; extra slots = suspect variants */
 
 /* Fold the 8-way actor heading into the 4 sprite facings (bank order S,N,E,W);
@@ -146,14 +162,86 @@ static u8  s_anim_ptx[MAX_ACTORS];
 static u8  s_anim_pty[MAX_ACTORS];
 static u8  s_anim_move[MAX_ACTORS];
 static u16 s_anim_tick;
+/* The van's free-running pulse phases.  These lived as function-local statics
+ * inside the four things that breathe - the radar's sweep beam, the evidence
+ * and extraction glow, the order crosshair's corners and the alarm strip - so
+ * render_anim_reset() could not reach them.  That made it a lie: it exists to
+ * freeze the frame for a reproducible screenshot, and four things carried on
+ * moving anyway, which is why two "identical" composed frames were never
+ * actually identical.  File scope, and reset with everything else. */
+static u16 s_radar_sweep;
+static u16 s_amb_tick;
+static u16 s_mark_tick;
+static u8  s_alarm_ph;
 
-/* Pick the walk frame: STAND (0) when still, else WALK1/WALK2 alternating on
- * the animation phase, offset per actor so they don't march in lockstep. */
-static u8 bob_walk_frame(u8 moving, u16 phase, u8 idx)
+/* Pick the walk frame from THIS actor's stride, not a global clock.  The
+ * frame used to flip every 4 rendered frames regardless of how fast the
+ * figure was actually crossing its tile, so the legs swapped mid-glide and
+ * the feet slid.  Now the leg that is forward is a function of how far
+ * through the stride the actor is (its sub-tile offset eases from a full
+ * tile back to zero), and the two strides of a pace alternate on the tile
+ * parity - so left and right legs lead in turn, like walking.  STAND (0)
+ * the moment the actor is still. */
+/* Is this actor visibly DOING something with its hands right now?  The five
+ * verbs the game is about all look the same from twelve feet away, which is
+ * the point: one working pose covers PHOTO, PLANT BUG, SEARCH, ARREST and
+ * INTERROGATE.  A guard mid-search works too - he is turning the place over. */
+static u8 bob_is_working(const Actor *a)
 {
-    if (!moving) return 0;
-    return (u8)(1 + (((phase >> 2) + idx) & 1));
+    if (a->type == ACTOR_ROOKIE) {
+        switch (g_game.rookie.active_cmd) {
+            case CMD_SEARCH: case CMD_PLANT_BUG: case CMD_PHOTO:
+            case CMD_INTERROGATE: case CMD_ARREST: case CMD_USE_ITEM:
+                return 1;
+            default: return 0;
+        }
+    }
+    return (u8)(a->state == ST_SEARCHING);
 }
+
+static u8 bob_walk_frame(const Actor *a, u8 moving)
+{
+    s16 off;
+    u8 far_through;
+    /* Down and staying down.  render_bobs used to `continue` on ST_DEAD, so a
+     * body simply ceased to exist the frame it fell - in a game where the
+     * whole tension is whether anyone finds out what happened. */
+    if (a->state == ST_DEAD) return BOB_DOWN;
+    if (!moving && bob_is_working(a)) {
+        /* Two frames, slow: reach and extension alternating about three times
+         * a second reads as working at something, not as a twitch. */
+        return (u8)(((s_anim_tick >> 3) & 1u) ? BOB_WORK2 : BOB_WORK1);
+    }
+    if (!moving) {
+        /* IDLE IS NOT DEAD.  Every actor that was not mid-stride returned the
+         * one STAND pose, so up to twenty-four figures stood as identical
+         * statues - the floor read as a diorama.  A guard standing his post
+         * shifts his weight: hold STAND, then flick to the passing pose for a
+         * few frames, on a long cycle phased per actor so nobody breathes in
+         * lockstep.  It costs one compare; the frames already exist. */
+        u16 ph = (u16)(s_anim_tick + (u16)a->id * 37u);
+        if (a->state == ST_ARRESTED) return BOB_STAND;
+        return (u8)(((ph % 150u) < 6u) ? BOB_WALK2 : BOB_STAND);
+    }
+    off = (s16)(a->ox < 0 ? -a->ox : a->ox);
+    if (a->oy > off) off = a->oy;
+    else if ((s16)-a->oy > off) off = (s16)-a->oy;
+    /* off runs (TILE_SIZE<<8) -> 0 across one stride: the mid-stride half is
+     * the planted-foot pose, the tail is the passing pose. */
+    far_through = (u8)(off > ((s16)TILE_SIZE << 7));   /* first half of it   */
+    return (u8)(BOB_WALK1 + ((far_through ^ ((a->tx ^ a->ty) & 1)) & 1));
+}
+
+/* Masked rectangular fill: like blt_fill, but the FIRST and LAST word of every
+ * line are merged through 'fwm'/'lwm' instead of being written whole, so a
+ * rect whose edges fall mid-word leaves the pixels outside it untouched.  On
+ * the Amiga this is one blit (A = BLTADAT 0xFFFF shaped by BLTAFWM/BLTALWM,
+ * B = the fill data, C = D = the destination, minterm $CA = (A&B)|(~A&C));
+ * on the host it is the same descriptor in software, so the pixel-parity
+ * verifier can prove the two agree. */
+static void blt_fill_masked(u8 *dst, u16 value, int words, int lines,
+                            int dmod, u16 fwm, u16 lwm);
+static void blit_sync(void);
 
 /* Bumped when a mission (re)starts so per-tick render caches invalidate. */
 static u16 s_world_gen;
@@ -169,6 +257,8 @@ void render_anim_reset(void)
         s_anim_move[i] = 0;
     }
     s_anim_tick = 0;
+    s_radar_sweep = s_amb_tick = s_mark_tick = 0;
+    s_alarm_ph = 0;
     s_world_gen++;
     render_radar_invalidate();       /* new mission/map: recompose the plaque */
 }
@@ -191,8 +281,51 @@ void render_anim_reset(void)
 static u8 *s_planes[BPLANES];           /* current back buffer planes   */
 static u8 *s_bg_planes[BPLANES];        /* clean chrome background planes*/
 
+/* ---- per-tick draw census (host only) ----------------------------------- *
+ * Optimisation work on this engine kept stopping one step short because the
+ * cost of a plane-byte read-modify-write was being ESTIMATED at 20-30 cycles
+ * when the 68000 output is 60-110.  A three-fold error in the constant is
+ * enough to make a hot path look affordable when it is not, so the constant
+ * is no longer the thing we reason about: these counters are.
+ *
+ * They count what the frame actually did, not what we think it costs.  Host
+ * only - the Amiga build compiles them out entirely, so the shipping binary
+ * carries nothing.  `blackwire_host perfvan` prints them per tick. */
+#ifdef TARGET_HOST
+static void tbox_add(int x, int y, int w, int h);
+static int s_tbox_n;          /* see the layout overlap detector below */
+typedef struct {
+    u32 glyphs;            /* 8x8 text cells drawn                  */
+    u32 glyph_unaligned;   /* ...of which straddle a byte boundary  */
+    u32 glyph_rows;        /* non-blank glyph rows written          */
+    u32 chunky_px;         /* portrait/icon pixels composited       */
+    u32 plane_bytes;       /* plane-byte read-modify-writes         */
+    u32 clipped;           /* glyphs that ran off the screen edge   */
+} BwPerf;
+static BwPerf s_perf;
+#define BW_PERF_ADD(field, n)  (s_perf.field += (u32)(n))
+void render_perf_reset(void)
+{
+    s_perf.glyphs = s_perf.glyph_unaligned = s_perf.glyph_rows = 0;
+    s_perf.chunky_px = s_perf.plane_bytes = s_perf.clipped = 0;
+    s_tbox_n = 0;
+}
+void render_perf_get(u32 *out5)
+{
+    out5[0] = s_perf.glyphs;     out5[1] = s_perf.glyph_unaligned;
+    out5[2] = s_perf.glyph_rows; out5[3] = s_perf.chunky_px;
+    out5[4] = s_perf.plane_bytes; out5[5] = s_perf.clipped;
+}
+#else
+#define BW_PERF_ADD(field, n)  ((void)0)
+#endif
+
 /* CPU barrier against an in-flight blit; see the blitter notes further down. */
 static void blit_sync(void);
+/* Aim the drawing planes at the FRONT (displayed) buffer - the selection
+ * fast path paints its two rows straight into the visible page.  Host: the
+ * single memory buffer IS the page; no-op. */
+static void render_aim_front(int on);
 
 /* Set one pixel to palette index 'c' across all four planes. */
 static void pl_pset(u8 *const *pl, int x, int y, u8 c)
@@ -217,6 +350,28 @@ static void pl_rect(u8 *const *pl, int x, int y, int w, int h, u8 c)
     if (x + w > SCREEN_W) w = SCREEN_W - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
     if (w <= 0 || h <= 0) return;
+    /* THE BLITTER OWNS BIG RECTS.  This was the largest single CPU cost in
+     * every screen - measured at ~9 K plane read-modify-writes per van tick
+     * and ~71 K for one case-files repaint.  A rect two or more WORDS wide
+     * goes to blt_fill_masked: one blit per plane, edges carved by
+     * BLTAFWM/BLTALWM, the CPU free while it runs.  Narrow rects (rules,
+     * bevels, single columns) stay on the CPU, where blit setup would cost
+     * more than the pixels.  Only the interleaved game planes qualify - the
+     * caller may be pointing at the background buffer or a staging area, so
+     * the fast path checks it is really the live 4-plane layout. */
+    if ((pl == s_planes || pl == s_bg_planes) && (w >> 4) >= 2) {
+        int b0 = x >> 4, b1 = (x + w - 1) >> 4;        /* word columns      */
+        int nwords = b1 - b0 + 1;
+        u16 fwm = (u16)(0xFFFFu >> (x & 15));
+        u16 lwm = (u16)(0xFFFFu << (15 - ((x + w - 1) & 15)));
+        for (p = 0; p < BPLANES; ++p) {
+            blt_fill_masked(pl[p] + y * GROWB + b0 * 2,
+                            (u16)(((c >> p) & 1) ? 0xFFFF : 0x0000),
+                            nwords, h, GROWB - nwords * 2, fwm, lwm);
+        }
+        blit_sync();          /* callers assume the pixels are there on return */
+        return;
+    }
     for (p = 0; p < BPLANES; ++p) setb[p] = ((c >> p) & 1) ? 0xFF : 0x00;
 
     for (yy = 0; yy < h; ++yy) {
@@ -278,15 +433,24 @@ static void pl_text(u8 *const *pl, int x, int y, const char *s, u8 c)
         if (ch < FONT_FIRST || ch >= FONT_FIRST + FONT_COUNT) ch = '?';
         gly = font8x8[ch - FONT_FIRST];
         if (cx < 0 || cx + 8 > SCREEN_W) {         /* edge glyph: exact clip */
+            /* A glyph clipped by the screen edge is nearly always a layout
+             * bug rather than a deliberate effect - a label that outgrew its
+             * box and now reads as a truncated word.  Counted so a test can
+             * refuse to ship one; see the text-fit check in the self-test. */
+            if (*s != ' ') BW_PERF_ADD(clipped, 1);
             pl_glyph_slow(pl, cx, y, gly, c);
             continue;
         }
         bytep = cx >> 3;
         sh = cx & 7;
+        BW_PERF_ADD(glyphs, 1);
+        BW_PERF_ADD(glyph_unaligned, sh ? 1 : 0);
         for (row = 0; row < 8; ++row) {
             int dy = y + row, off, p;
             u8 g = gly[row];
             if (g == 0 || dy < 0 || dy >= SCREEN_H) continue;
+            BW_PERF_ADD(glyph_rows, 1);
+            BW_PERF_ADD(plane_bytes, sh ? BPLANES * 2 : BPLANES);
             off = dy * GROWB + bytep;
             if (sh == 0) {                          /* byte-aligned glyph */
                 for (p = 0; p < BPLANES; ++p) {
@@ -338,107 +502,372 @@ static void pl_tile(u8 *const *pl, int px, int py, u8 tile, int dim)
  * blit's minterm 0x0FCA (D=(A&B)|(~A&C), A=mask B=src C=dst) done by CPU - fast
  * for a 16x16 area, and identical on host and Amiga so it verifies on the host.
  * Rows off-screen are clipped. */
-static void pl_bob(u8 *const *pl, int px, int py, u8 sprite)
+/* Composite a masked 16x16 BOB at ANY pixel x (not just byte-aligned): the
+ * 16-bit sprite and mask words are shifted right by (px & 7) into three
+ * bytes, so a figure can stand - and glide - on any pixel column.  Tile-
+ * aligned placements (shift 0) still take the original two-byte path, so the
+ * common case costs exactly what it always did; only actors mid-stride pay
+ * for the third byte.  Sub-tile motion is what makes a walk read as walking
+ * instead of a figure snapping from tile to tile. */
+static void pl_bob_clip(u8 *const *pl, int px, int py, u8 sprite,
+                        int clip_x0, int clip_x1, int clip_y0, int clip_y1)
 {
     const u8 *src  = s_sprites + 2 + (u16)sprite * SPRITE_BYTES;
     const u8 *mask = src + 128;         /* colour data is row-interleaved */
-    int p, row;
+    int p, row, b;
     int colb = px >> 3;
+    int sh   = px & 7;
+    int b0 = clip_x0 >> 3;                       /* first byte column allowed */
+    int b1 = (clip_x1 - 1) >> 3;                 /* last  byte column allowed */
+    u8  keep[3];
+    if (b0 < 0) b0 = 0;
+    if (b1 > ROWB - 1) b1 = ROWB - 1;
+    /* Which of the (up to) three destination byte columns may be touched: a
+     * figure mid-stride at the viewport edge must not bleed into the van's
+     * panels, and must never index outside the row. */
+    for (b = 0; b < 3; ++b) {
+        int c = colb + b;
+        keep[b] = (u8)(c >= b0 && c <= b1 ? 0xFF : 0x00);
+    }
+    if (!keep[0] && !keep[1] && !keep[2]) return;   /* fully clipped away */
     blit_sync();                    /* composites onto freshly-blitted tiles */
     for (row = 0; row < 16; ++row) {
         int dy = py + row, off;
-        u8 mhi, mlo;
-        if (dy < 0 || dy >= SCREEN_H) { src += 2 * BPLANES; continue; }
-        mhi = mask[row * 2];
-        mlo = mask[row * 2 + 1];
+        u16 mw;
+        u8 m0, m1, m2;
+        if (dy < clip_y0 || dy >= clip_y1) { src += 2 * BPLANES; continue; }
+        mw = (u16)(((u16)mask[row * 2] << 8) | mask[row * 2 + 1]);
+        m0 = (u8)((u8)(mw >> (8 + sh))            & keep[0]);
+        m1 = (u8)((u8)((mw >> sh) & 0xFF)         & keep[1]);
+        m2 = (u8)((sh ? (u8)(mw << (8 - sh)) : 0) & keep[2]);
         off = dy * GROWB + colb;
         for (p = 0; p < BPLANES; ++p, src += 2) {
-            pl[p][off]     = (u8)((pl[p][off]     & ~mhi) | (src[0] & mhi));
-            pl[p][off + 1] = (u8)((pl[p][off + 1] & ~mlo) | (src[1] & mlo));
+            u16 sw = (u16)(((u16)src[0] << 8) | src[1]);
+            if (m0) {
+                u8 s0 = (u8)(sw >> (8 + sh));
+                pl[p][off] = (u8)((pl[p][off] & ~m0) | (s0 & m0));
+            }
+            if (m1) {
+                u8 s1 = (u8)((sw >> sh) & 0xFF);
+                pl[p][off + 1] = (u8)((pl[p][off + 1] & ~m1) | (s1 & m1));
+            }
+            if (m2) {
+                u8 s2 = (u8)(sw << (8 - sh));
+                pl[p][off + 2] = (u8)((pl[p][off + 2] & ~m2) | (s2 & m2));
+            }
         }
     }
 }
 
-/* Composite a 32x32 chunky rookie portrait at (px,py), colour 0 transparent.
- * The row offset is computed once per row (not per pixel); the bit mask just
- * rotates as x walks the row. */
-static void pl_portrait(int px, int py, u8 which)
+static void pl_bob(u8 *const *pl, int px, int py, u8 sprite)
 {
-    const u8 *img = s_portraits + 2 + (u16)which * (PORTRAIT_W * PORTRAIT_H);
+    pl_bob_clip(pl, px, py, sprite, 0, SCREEN_W, 0, SCREEN_H);
+}
+
+/* Composite a chunky (colour-0-transparent) WxH image into a plane set.
+ *
+ * This is the most expensive primitive in the engine: it recomputes a byte
+ * offset and a bit mask PER PIXEL, then does four read-modify-writes on it.
+ * Measured on 68000 output that is ~443 cycles a drawn pixel, so one 32x32
+ * portrait is ~390,000 cycles - more than a whole 283,600-cycle tick budget
+ * for one face.  Nothing this expensive may run on the per-tick path.
+ *
+ * Hence the plane-set argument: callers composite ONCE into the chrome
+ * background (s_bg_planes) when the image actually changes, and the existing
+ * whole-screen restore blit delivers it every frame afterwards for free.
+ * See portrait_bake() and draw_chrome(). */
+static void pl_chunky(u8 *const *pl, int px, int py, const u8 *img,
+                      int iw, int ih)
+{
     int y, x, p;
     blit_sync();
-    for (y = 0; y < PORTRAIT_H; ++y) {
-        const u8 *row = img + y * PORTRAIT_W;
+    for (y = 0; y < ih; ++y) {
+        const u8 *row = img + y * iw;
         int dy = py + y, rowoff;
         if (dy < 0 || dy >= SCREEN_H) continue;
         rowoff = dy * GROWB;
-        for (x = 0; x < PORTRAIT_W; ++x) {
+        for (x = 0; x < iw; ++x) {
             u8 c = row[x];
             int dx = px + x, off;
             u8 bit;
             if (!c || dx < 0 || dx >= SCREEN_W) continue;
             off = rowoff + (dx >> 3);
             bit = (u8)(0x80 >> (dx & 7));
+            BW_PERF_ADD(chunky_px, 1);
+            BW_PERF_ADD(plane_bytes, BPLANES);
             for (p = 0; p < BPLANES; ++p) {
-                if ((c >> p) & 1) s_planes[p][off] |= bit;
-                else              s_planes[p][off] &= (u8)~bit;
+                if ((c >> p) & 1) pl[p][off] |= bit;
+                else              pl[p][off] &= (u8)~bit;
             }
         }
     }
 }
 
-/* Composite one 8x8 HUD icon (colour 0 keyed transparent) into the game planes.
- * Same chunky path as the portrait, just 8x8 - a handful of these per frame in
- * the status strip is negligible. */
+static void pl_portrait_at(u8 *const *pl, int px, int py, u8 which)
+{
+    if (s_portraits == NULL || which >= s_portrait_count) return;
+    pl_chunky(pl, px, py,
+              s_portraits + 2 + (u16)which * (PORTRAIT_W * PORTRAIT_H),
+              PORTRAIT_W, PORTRAIT_H);
+}
+
+static void pl_icon_at(u8 *const *pl, int px, int py, u8 which)
+{
+    if (s_icons == NULL || which >= s_icon_count) return;
+    pl_chunky(pl, px, py, s_icons + 2 + (u16)which * (ICON_DIM * ICON_DIM),
+              ICON_DIM, ICON_DIM);
+}
+
+/* Composite one 8x8 HUD icon into the live game planes.  Kept for the screens
+ * that draw an icon at a position the chrome cannot know in advance; the van's
+ * five fixed status icons are baked into the chrome instead. */
 void render_icon(int px, int py, u8 which)
 {
-    const u8 *img;
-    int y, x, p;
-    if (s_icons == NULL || which >= s_icon_count) return;
-    img = s_icons + 2 + (u16)which * (ICON_DIM * ICON_DIM);
-    blit_sync();
-    for (y = 0; y < ICON_DIM; ++y) {
-        const u8 *row = img + y * ICON_DIM;
-        int dy = py + y, rowoff;
-        if (dy < 0 || dy >= SCREEN_H) continue;
-        rowoff = dy * GROWB;
-        for (x = 0; x < ICON_DIM; ++x) {
-            u8 c = row[x];
-            int dx = px + x, off;
-            u8 bit;
-            if (!c || dx < 0 || dx >= SCREEN_W) continue;
-            off = rowoff + (dx >> 3);
-            bit = (u8)(0x80 >> (dx & 7));
-            for (p = 0; p < BPLANES; ++p) {
-                if ((c >> p) & 1) s_planes[p][off] |= bit;
-                else              s_planes[p][off] &= (u8)~bit;
-            }
-        }
+    pl_icon_at(s_planes, px, py, which);
+}
+
+/* ---- baked portraits ---------------------------------------------------- *
+ * The van shows two 32x32 chunky faces: the agent's in the vitals panel and
+ * the subject's on the CAM monitor.  Composited per tick they cost ~777,000
+ * cycles between them, against a 283,600-cycle budget - on their own, nearly
+ * three times the whole frame.  They change when the agent's condition or the
+ * subject in frame changes, which is a few times a minute.
+ *
+ * So each is baked into the chrome background when - and only when - it
+ * changes, and the per-frame restore blit carries it thereafter.  The slot's
+ * frame and backing are baked with it, so nothing on the per-tick path needs
+ * to clear the area first.
+ *
+ * `want` is the portrait index plus one, so 0 can mean "no face here". */
+enum { PBAKE_VITALS, PBAKE_CAM, PBAKE_SLOTS };
+static u8 s_pbake[PBAKE_SLOTS];          /* what is currently in the chrome  */
+
+/* ---- baked text --------------------------------------------------------- *
+ * The van draws ~163 text cells a tick and the overwhelming majority of them
+ * are pixel-identical to the tick before: menu verbs, objective lines, log
+ * rows, panel labels.  Measured, that is 1,095 glyph rows and ~8,600 plane-
+ * byte read-modify-writes a tick - 243% of the frame budget spent redrawing
+ * words that did not change.
+ *
+ * render_text_baked draws into the chrome background as well as the back
+ * buffer, and keyed on its own (x,y) it does nothing at all when the string
+ * and colour are what it already put there.  The per-frame restore blit then
+ * delivers the text for free, exactly as it does the bezels.
+ *
+ * `bgcol` is what the slot sits on, so a changed string can erase its own
+ * predecessor - a baked slot cannot rely on the caller having cleared the
+ * area, because on an unchanged tick the caller does nothing either.
+ *
+ * Keyed by position rather than by an explicit slot id on purpose: a caller
+ * that moves its text to a new place gets a new slot automatically instead of
+ * silently reusing a stale one. */
+#define TBAKE_SLOTS  56
+#define TBAKE_CHARS  26
+typedef struct {
+    s16 x, y;
+    u8  w, col, bgcol, used;
+    char s[TBAKE_CHARS];
+} TextBake;
+static TextBake s_tbake[TBAKE_SLOTS];
+
+static void tbake_invalidate(void)
+{
+    int i;
+    for (i = 0; i < TBAKE_SLOTS; ++i) s_tbake[i].used = 0;
+}
+
+/* The CRT static's LFSR seed (see render_crt_noise); declared here because the
+ * parity harness below re-seeds it. */
+static u16 s_crt_seed = 0xACE1;
+
+/* Host-only escape hatch for the parity test: with baking off, every baked
+ * primitive draws its slot LIVE into the back buffer and touches the chrome
+ * not at all - the behaviour these calls replaced.  The test composes the van
+ * both ways and requires the frames to be identical to the byte, which is the
+ * only honest way to know a cache is a cache and not a bug. */
+#ifdef TARGET_HOST
+static int s_bake_off;
+void render_bake_set_enabled(int on)
+{
+    s_bake_off = !on;
+    tbake_invalidate();
+    s_pbake[PBAKE_VITALS] = s_pbake[PBAKE_CAM] = 0xFF;
+    s_crt_seed = 0xACE1;    /* the CRT static is an LFSR: the parity test has
+                             * to compare frames drawn from the same seed, or
+                             * it compares snow rather than the cache */
+}
+u32 render_frame_size(void)  { return (u32)(SCREEN_H * GROWB); }
+const void *render_frame_ptr(void) { return (const void *)s_planes[0]; }
+#else
+#define s_bake_off 0
+#endif
+
+void render_text_baked(int x, int y, int w, u8 bgcol, const char *s, u8 col)
+{
+    int i, free_slot = -1;
+    TextBake *t;
+    if (s == NULL) s = "";
+    if (s_bake_off) {
+        blit_sync();
+        pl_rect(s_planes, x, y, w, 8, bgcol);
+        pl_text(s_planes, x, y, s, col);
+        return;
     }
+    for (i = 0; i < TBAKE_SLOTS; ++i) {
+        if (!s_tbake[i].used) { if (free_slot < 0) free_slot = i; continue; }
+        if (s_tbake[i].x == (s16)x && s_tbake[i].y == (s16)y) break;
+    }
+    if (i == TBAKE_SLOTS) {
+        if (free_slot < 0) {          /* table full: fall back to live text */
+            blit_sync();
+            pl_text(s_planes, x, y, s, col);
+            return;
+        }
+        i = free_slot;
+        s_tbake[i].used = 0;
+    }
+    t = &s_tbake[i];
+    if (t->used && t->col == col && t->bgcol == bgcol && t->w == (u8)w) {
+        int k;                                   /* same words, same colour? */
+        for (k = 0; k < TBAKE_CHARS - 1 && (t->s[k] || s[k]); ++k)
+            if (t->s[k] != s[k]) break;
+        if (k >= TBAKE_CHARS - 1 || (!t->s[k] && !s[k])) return;   /* nothing to do */
+    }
+    {
+        int k;
+        for (k = 0; k < TBAKE_CHARS - 1 && s[k]; ++k) t->s[k] = s[k];
+        t->s[k] = '\0';
+    }
+    t->x = (s16)x; t->y = (s16)y; t->w = (u8)w;
+    t->col = col;  t->bgcol = bgcol; t->used = 1;
+    blit_sync();
+    pl_rect(s_bg_planes, x, y, w, 8, bgcol);
+    pl_text(s_bg_planes, x, y, t->s, col);
+    pl_rect(s_planes,    x, y, w, 8, bgcol);
+    pl_text(s_planes,    x, y, t->s, col);
+}
+
+/* A slot's backing, repainted whenever the face changes or leaves.  It has to
+ * reproduce what was underneath EXACTLY: a baked slot that clears to the wrong
+ * colour leaves a rectangle of it on screen until something else happens to
+ * redraw that area, which may be never.
+ *
+ * feed_y < 0 gives the vitals framing (a bevel and a black plate).  Otherwise
+ * the slot sits on the CAM monitor and the backing is that monitor's own dim
+ * phosphor and scanline comb - feed_y being the comb's origin, so the repaint
+ * lands in phase and is invisible. */
+static void pbake_backing(u8 *const *pl, int px, int py, int feed_y)
+{
+    if (feed_y < 0) {
+        pl_rect(pl, px - 1, py - 1, PORTRAIT_W + 2, PORTRAIT_H + 2, 3);
+        pl_rect(pl, px, py, PORTRAIT_W, PORTRAIT_H, 0);
+        return;
+    }
+    pl_rect(pl, px, py, PORTRAIT_W, PORTRAIT_H, 1);
+    {
+        int row;
+        for (row = 0; row < PORTRAIT_H; ++row)
+            if (((py + row) - feed_y) & 1)
+                pl_rect(pl, px, py + row, PORTRAIT_W, 1, 0);
+    }
+}
+
+static void portrait_bake(u8 slot, int px, int py, u8 want, int feed_y)
+{
+    if (s_bake_off) {                     /* parity reference: live, per tick */
+        pbake_backing(s_planes, px, py, feed_y);
+        if (want) pl_portrait_at(s_planes, px, py, (u8)(want - 1));
+        return;
+    }
+    if (s_pbake[slot] == want) return;    /* already in the background */
+    s_pbake[slot] = want;
+    /* Bake into the chrome AND into this frame's buffer: the restore blit for
+     * the current frame has already run, so the back buffer would otherwise
+     * keep showing the previous face until the next one. */
+    pbake_backing(s_bg_planes, px, py, feed_y);
+    pbake_backing(s_planes,    px, py, feed_y);
+    if (want == 0) return;                /* backing only: no face in frame */
+    pl_portrait_at(s_bg_planes, px, py, (u8)(want - 1));
+    pl_portrait_at(s_planes,    px, py, (u8)(want - 1));
 }
 
 /* Public primitives + the tile wrapper the map viewport calls.  Both are CPU
  * read-modify-writes into plane memory, so they wait out any in-flight blit. */
 void render_rect(int x, int y, int w, int h, u8 color) { blit_sync(); pl_rect(s_planes, x, y, w, h, color); }
-void render_text(int x, int y, const char *s, u8 color) { blit_sync(); pl_text(s_planes, x, y, s, color); }
+void render_text(int x, int y, const char *s, u8 color)
+{
+#ifdef TARGET_HOST
+    int n = 0;
+    while (s && s[n]) ++n;
+    tbox_add(x, y, n * 8, 8);
+#endif
+    blit_sync();
+    pl_text(s_planes, x, y, s, color);
+}
 
 /* Ordered 50% dither into the 4-plane game buffer - background texture and
  * soft panels the 16-colour ramp can't hold otherwise (matches spl_dither on
  * the static screens).  A menu-only cost; the dirty-flag gate keeps it off
- * the per-frame path. */
+ * the per-frame path.
+ *
+ * Byte-wise, NOT per-pixel: a 50% checkerboard is, on any given row and plane,
+ * a single repeating byte - 0x00/0xFF where the plane's two colour bits match,
+ * 0x55/0xAA (phased by the row's parity) where they differ.  So a whole row is
+ * a byte fill with masked edges, exactly like pl_rect.  The old per-pixel path
+ * was ~300 cycles x up to 80k pixels for one full-screen call - literal
+ * SECONDS of a 7 MHz frame - and the case-files/debrief menus paid it on every
+ * dirty repaint AND on the ~2 Hz safety refresh, so the case selector froze for
+ * seconds at a time while the CIA-driven music played on ("everything crawls,
+ * the audio is fine").  The output is bit-for-bit identical to the old loop. */
 void render_dither(int x, int y, int w, int h, u8 ca, u8 cb)
 {
-    int yy, xx;
+    int yy, p;
+    u8 evenb[BPLANES], oddb[BPLANES];
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > SCREEN_W) w = SCREEN_W - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
     if (w <= 0 || h <= 0) return;
     blit_sync();
-    for (yy = 0; yy < h; ++yy)
-        for (xx = 0; xx < w; ++xx)
-            pl_pset(s_planes, x + xx, y + yy,
-                    (u8)(((x + xx + y + yy) & 1) ? ca : cb));
+    /* Per plane: the pattern byte for even and odd absolute rows.  A byte's
+     * leftmost pixel sits at an even X (bytes are 8-aligned), so within a byte
+     * (X+Y)&1 tracks (column_in_byte + Y)&1 - fully determined by the plane's
+     * two colour bits and the row parity. */
+    for (p = 0; p < BPLANES; ++p) {
+        u8 a = (u8)((ca >> p) & 1);       /* bit where (X+Y) is odd  -> ca */
+        u8 b = (u8)((cb >> p) & 1);       /* bit where (X+Y) is even -> cb */
+        evenb[p] = (u8)((b ? 0xAA : 0) | (a ? 0x55 : 0));
+        oddb[p]  = (u8)((a ? 0xAA : 0) | (b ? 0x55 : 0));
+    }
+    for (yy = 0; yy < h; ++yy) {
+        int dy = y + yy;
+        int xl = x, xr = x + w - 1;
+        int bl = xl >> 3, br = xr >> 3;
+        int off = dy * GROWB;
+        int b;
+        if (bl == br) {
+            u8 mask = 0;
+            for (b = xl; b <= xr; ++b) mask |= (u8)(0x80 >> (b & 7));
+            for (p = 0; p < BPLANES; ++p) {
+                u8 pat = (u8)((dy & 1) ? oddb[p] : evenb[p]);
+                s_planes[p][off + bl] =
+                    (u8)((s_planes[p][off + bl] & ~mask) | (pat & mask));
+            }
+        } else {
+            u8 lmask = 0, rmask = 0;
+            for (b = xl; b < (bl + 1) * 8; ++b) lmask |= (u8)(0x80 >> (b & 7));
+            for (b = (br << 3); b <= xr; ++b)   rmask |= (u8)(0x80 >> (b & 7));
+            for (p = 0; p < BPLANES; ++p) {
+                u8 pat = (u8)((dy & 1) ? oddb[p] : evenb[p]);
+                int bb;
+                s_planes[p][off + bl] =
+                    (u8)((s_planes[p][off + bl] & ~lmask) | (pat & lmask));
+                for (bb = bl + 1; bb < br; ++bb) s_planes[p][off + bb] = pat;
+                s_planes[p][off + br] =
+                    (u8)((s_planes[p][off + br] & ~rmask) | (pat & rmask));
+            }
+        }
+    }
 }
 
 /* A bevelled panel: fill, a lit top-left edge and a dark bottom-right edge -
@@ -450,19 +879,6 @@ void render_frame(int x, int y, int w, int h, u8 fill, u8 light, u8 dark)
     render_rect(x, y, 1, h, light);
     render_rect(x, y + h - 1, w, 1, dark);
     render_rect(x + w - 1, y, 1, h, dark);
-}
-
-/* The hot map path: a fully-visible, undimmed tile draws through the blitter
- * (one 1-word x 16-line copy per plane); dimmed (fog) or edge-clipped tiles
- * fall back to the CPU planar copy that can mask/clip per row. */
-static void pl_tile_blit(int px, int py, u8 tile);
-static void render_tile(int px, int py, u8 tile, int dim)
-{
-    if (!dim && px >= 0 && px + TILE_SIZE <= SCREEN_W &&
-        py >= 0 && py + TILE_SIZE <= SCREEN_H)
-        pl_tile_blit(px, py, tile);
-    else
-        pl_tile(s_planes, px, py, tile, dim);
 }
 
 /* Blitter primitives (defined per target below): a rectangular word-copy and a
@@ -481,6 +897,7 @@ static void render_tile(int px, int py, u8 tile, int dim)
  * and blit_sync is a no-op - same call sites, same semantics. */
 static void blt_copy(u8 *dst, const u8 *src, int words, int lines, int dmod, int smod);
 static void blt_fill(u8 *dst, u16 value, int words, int lines, int dmod);
+
 
 /* Set when render_end_frame already kicked the next frame's chrome restore
  * (it runs on the blitter while the CPU executes the logic tick). */
@@ -567,6 +984,9 @@ static void static_pal_load(const u16 *pal);
  * the restore effectively free by the time drawing starts. */
 void render_begin_frame(void)
 {
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    render_diag_mark(0x30);
+#endif
     static_leave();                     /* back to the 4-plane game display */
     s_gband_count = 0;                  /* bands re-arm per frame (or stay off) */
     if (s_restored) {                   /* already restored off-frame */
@@ -579,7 +999,7 @@ void render_begin_frame(void)
 /* Clear the whole screen to a palette colour via a blitter fill per plane.
  * With the interleaved layout a plane's rows sit GROWB apart, so each fill
  * skips the other three planes' rows via the destination modulo. */
-static void render_clear(u8 color)
+void render_clear(u8 color)
 {
     int p;
     for (p = 0; p < BPLANES; ++p) {
@@ -640,7 +1060,7 @@ static void fmt_time(char *buf, u16 secs)
 }
 
 /* ========================================================================= *
- * PORTABLE COMPOSITION  (built on render_rect / render_text / render_tile)
+ * PORTABLE COMPOSITION  (built on render_rect / render_text / the map cache)
  * ========================================================================= */
 static u8 tile_color(const MapCell *c, int live)
 {
@@ -662,7 +1082,10 @@ static void gauge(int x, int y, int w, int h, int val, int maxv, u8 frame, u8 fi
     fw = ((w - 2) * val) / maxv;
     if (fw < 0) fw = 0;
     if (fw > w - 2) fw = w - 2;
-    if (fw > 0) render_rect(x + 1, y + 1, fw, h - 2, fill);
+    if (fw > 0) {
+        render_rect(x + 1, y + 1, fw, h - 2, fill);
+        render_rect(x + 1, y + 1, fw, 1, 15);
+    }
 }
 
 void render_status_bar(void)
@@ -676,50 +1099,59 @@ void render_status_bar(void)
     if (g_game.alarm >= 120) {
         static const u16 k_pulse[8] = { 0x300, 0x500, 0x800, 0xA00,
                                         0xC11, 0xA00, 0x800, 0x500 };
-        static u8 ph;
         CopperBand b[2];
-        b[0].y = 0;      b[0].index = 2; b[0].rgb = k_pulse[(ph >> 2) & 7];
+        b[0].y = 0;      b[0].index = 2; b[0].rgb = k_pulse[(s_alarm_ph >> 2) & 7];
         b[1].y = ZSB_H;  b[1].index = 2; b[1].rgb = s_palette_ingame[2];
-        ph++;
+        s_alarm_ph++;
         render_set_copper_bands(b, 2);
     }
 
-    render_rect(ZSB_X, ZSB_Y, ZSB_W, ZSB_H, 2);
-    /* Icon-led readouts: a clock, tape reel, heat flame, watching eye and
-     * evidence folder replace the old cryptic TIME/TAPE/HT/SU/EV tags, so the
-     * strip reads at a glance.  A missing icon bank falls back to nothing (the
-     * value still shows), so the HUD degrades gracefully. */
-    render_icon(2, 0, ICON_CLOCK);
-    fmt_time(buf, secs);
-    render_text(14, 0, buf, 15);
+    /* No strip fill and no icons here: the colour-2 background and the five
+     * icon-led readouts (clock, tape reel, heat flame, watching eye, evidence
+     * folder) are baked into the chrome and delivered by the restore blit.
+     * Only the values below them move, so only the values are drawn. */
+    /* Count DOWN to the hard deadline, not up from zero.  mission.c fails the
+     * op at time_limit and the bar only ever showed elapsed time, so the one
+     * number that can end the night was never on screen.  It goes amber under
+     * two minutes and red under thirty seconds. */
+    {
+        u16 lim = g_game.hdr.time_limit;
+        if (lim > 0) {
+            u16 left = (u16)(secs < lim ? lim - secs : 0);
+            fmt_time(buf, left);
+            render_text_baked(14, 0, 40, 2, buf,
+                        (u8)(left <= 30 ? 12 : left <= 120 ? 10 : 15));
+        } else {
+            fmt_time(buf, secs);
+            render_text_baked(14, 0, 40, 2, buf, 15);
+        }
+    }
     /* The reel: the number that matters.  White while roomy, amber under a
      * minute, alarm red under fifteen seconds; a red dot while recording. */
-    render_icon(66, 0, ICON_REEL);
+    if (g_game.flags & GF_RUSH) render_text(132, 0, "X4", 8);
     if (wire_tape_total() > 0) {
         u16 tl = wire_tape_left();
         fmt_time(buf, tl);
-        render_text(78, 0, buf,
+        render_text_baked(78, 0, 40, 2, buf,
                     (u8)(tl < 15 ? 12 : tl < 60 ? 10 : 15));
         if (wire_recording() && ((g_game.mission_clock >> 3) & 1u)) {
             render_rect(120, 1, 4, 6, 12);
         }
     } else {
-        render_text(78, 0, "--:--", 3);
+        render_text_baked(78, 0, 40, 2, "--:--", 3);
     }
     /* HEAT: the van's own exposure - amber climbing, red once it can be made
      * (stress moved to the AGENT panel to make room for the van's own risk). */
-    render_icon(160, 0, ICON_FLAME);
     gauge(172, 1, 36, 6, vanheat_level(), METER_MAX, 5,
           (u8)(vanheat_level() >= VANHEAT_MADE_AT ? 12 : 10));
-    render_icon(216, 0, ICON_EYE);
     gauge(228, 1, 36, 6, g_game.alarm, METER_MAX, 5,
           (u8)(g_game.alarm >= SUSPICION_ALARM ? 12 : 10));
-    render_icon(280, 0, ICON_FOLDER);
     fmt_uint(buf, g_game.evidence_score);
-    render_text(292, 0, buf, 8);
+    render_text_baked(288, 0, 32, 2, buf, 8);
     if (g_game.flags & GF_ACTION_MODE) {
-        render_rect(84, 0, 152, 8, 12);
-        render_text(92, 0, "* DIRECT CONTROL *", 15);
+        /* Replace only the heat gauge. Keep the tape, alarm and score intact. */
+        render_rect(128, 0, 84, 8, 12);
+        render_text(130, 0, "DIRECT ON", 15);
     }
 }
 
@@ -739,14 +1171,14 @@ void render_warrant_hud(void)
     valid = ws > 0;
     blink = (int)((g_game.mission_clock >> 3) & 1u);
     tcol = (u8)(!valid ? 12 : ws < 60 ? 10 : 15);
-    render_rect(VIEW_X + 2, VIEW_Y + 2, 62, 11, 0);
-    render_rect(VIEW_X + 2, VIEW_Y + 2, 62, 1, (u8)(valid ? 6 : 12));
-    render_text(VIEW_X + 5, VIEW_Y + 4, "WRT", 7);
+    render_rect(VIEW_X + 2, VIEW_Y + 2, 74, 11, 0);
+    render_rect(VIEW_X + 2, VIEW_Y + 2, 74, 1, (u8)(valid ? 6 : 12));
+    render_text(VIEW_X + 5, VIEW_Y + 4, "WRT", 8);
     if (valid) {
         fmt_time(buf, ws);
-        render_text(VIEW_X + 28, VIEW_Y + 4, buf, tcol);
+        render_text(VIEW_X + 32, VIEW_Y + 4, buf, tcol);
     } else if (blink) {
-        render_text(VIEW_X + 28, VIEW_Y + 4, "VOID", 12);
+        render_text(VIEW_X + 32, VIEW_Y + 4, "VOID", 12);
     }
 }
 
@@ -763,10 +1195,14 @@ void render_van_blackout(void)
     /* Map viewport: black + heavy snow. */
     render_rect(VIEW_X, VIEW_Y, VIEW_W, VIEW_H, 0);
     render_crt_noise(VIEW_X, VIEW_Y, VIEW_W, VIEW_H, 140);
-    render_rect(VIEW_X + 20, cy - 16, VIEW_W - 40, 32, 0);
+    render_rect(VIEW_X + 20, cy - 16, VIEW_W - 40, 32, 2);
+    render_rect(VIEW_X + 20, cy + 18, VIEW_W - 40, 3, 3);
+    if (secs <= BLACKOUT_SECONDS)
+        render_rect(VIEW_X + 20, cy + 18,
+                    (int)secs * (VIEW_W - 40) / BLACKOUT_SECONDS, 3, 8);
     render_rect(VIEW_X + 20, cy - 16, VIEW_W - 40, 1, 12);
     render_rect(VIEW_X + 20, cy + 15, VIEW_W - 40, 1, 12);
-    render_text(VIEW_X + 46, cy - 10, "RELOCATING", 12);
+    render_text(VIEW_X + 56, cy - 10, "RELOCATING", 12);
     buf[0] = '0'; buf[1] = ':';
     buf[2] = (char)('0' + (secs / 10) % 10);
     buf[3] = (char)('0' + secs % 10);
@@ -777,28 +1213,35 @@ void render_van_blackout(void)
     /* Right-column monitors: dead static, "SIGNAL DARK". */
     render_rect(ZM2_X + 2, ZM2_Y + 10, ZM2_W - 4, ZM2_H - 12, 0);
     render_crt_noise(ZM2_X + 2, ZM2_Y + 10, ZM2_W - 4, ZM2_H - 12, 40);
-    render_text(ZM2_X + 4, ZM2_Y + 1, "CAM 2", 3);
-    render_text(ZM2_X + 20, ZM2_Y + 22, "NO FEED", 3);
+    render_text(ZM2_X + 4, ZM2_Y + 1, "CAM 2", 5);
+    render_text(ZM2_X + 20, ZM2_Y + 22, "NO FEED", 5);
     render_rect(ZWIRE_X + 2, ZWIRE_Y + 10, ZWIRE_W - 4, ZWIRE_H - 12, 0);
     render_crt_noise(ZWIRE_X + 2, ZWIRE_Y + 10, ZWIRE_W - 4, ZWIRE_H - 12, 40);
-    render_text(ZWIRE_X + 4, ZWIRE_Y + 1, "WIRE", 3);
-    render_text(ZWIRE_X + 16, ZWIRE_Y + 28, "SIGNAL DARK", 3);
+    render_text(ZWIRE_X + 4, ZWIRE_Y + 1, "WIRE", 5);
+    render_text(ZWIRE_X + 16, ZWIRE_Y + 28, "SIGNAL DARK", 5);
     render_rect(ZM3_X + 2, ZM3_Y + 10, ZM3_W - 4, ZM3_H - 12, 0);
     render_crt_noise(ZM3_X + 2, ZM3_Y + 10, ZM3_W - 4, ZM3_H - 12, 30);
-    render_text(ZM3_X + 4, ZM3_Y + 1, "AGENT", 3);
-    render_text(ZM3_X + 20, ZM3_Y + 26, "OFF COMMS", 3);
+    render_rect(ZM3_X + 4, ZM3_Y + 1, 56, 8, 2);
+    render_text(ZM3_X + 4, ZM3_Y + 1, "AGENT", 5);
+    render_text(ZM3_X + 20, ZM3_Y + 26, "OFF COMMS", 5);
 }
 
 /* The "van made" modal banner over the map: the one hard choice. */
 void render_van_made(void)
 {
-    int by = VIEW_Y + VIEW_H / 2 - 14;
-    render_rect(VIEW_X + 8, by, VIEW_W - 16, 30, 0);
+    /* The box is VIEW_W - 16 = 176 pixels wide.  The key line used to be a
+     * single 25-glyph string - 200 pixels - starting 6 pixels inside it, so
+     * the most urgent modal in the game spilled thirty pixels of its own
+     * instructions out over the wire panel.  Two rows, each centred in the
+     * box, and the box grew to hold them. */
+    int by = VIEW_Y + VIEW_H / 2 - 19;
+    u8 col = (u8)(((g_game.mission_clock >> 2) & 1u) ? 15 : 10);
+    render_rect(VIEW_X + 8, by, VIEW_W - 16, 38, 0);
     render_rect(VIEW_X + 8, by, VIEW_W - 16, 1, 12);
-    render_rect(VIEW_X + 8, by + 29, VIEW_W - 16, 1, 12);
-    render_text(VIEW_X + 62, by + 4, "VAN MADE", 12);
-    render_text(VIEW_X + 18, by + 16, "FIRE RELOCATE  ESC HOLD",
-                (u8)(((g_game.mission_clock >> 2) & 1u) ? 15 : 10));
+    render_rect(VIEW_X + 8, by + 37, VIEW_W - 16, 1, 12);
+    render_text(VIEW_X + 56, by + 4, "VAN MADE", 12);        /* 8 glyphs  */
+    render_text(VIEW_X + 20, by + 16, "CLICK/FIRE RELOCATE", col);
+    render_text(VIEW_X + 36, by + 26, "CLICK/DOWN HOLD", col);
 }
 
 /* Bumped whenever the map cache below repaints; the vision-cone cache keys
@@ -814,6 +1257,105 @@ static u16 s_view_gen;
  * detects actual change; only then does the cache repaint, and a single
  * rectangle blit brings the fresh tiles into the CURRENT back buffer so the
  * change shows this frame, not next. */
+/* Pick a surface variant for this cell.  The tile bank carries several floors
+ * (4-8), walls (1-3) and shadowed floors (21-23) that are the same SURFACE
+ * with different wear - a crack, an oil stain, drag marks, a drain, a vent, a
+ * conduit.  Choosing between them from a hash of the tile coordinate breaks
+ * the repetition that made one grey checkerboard of every room, and costs the
+ * map data nothing: the mission still stores plain floor/wall/shadow.  The
+ * hash is a pure function of position, so the map cache stays stable. */
+static int wall_at(int tx, int ty)
+{
+    MapCell *c = tilemap_cell(tx, ty);
+    return c != NULL && (c->flags & TF_SOLID);
+}
+
+static int side_wall(int tx, int ty)
+{
+    return !wall_at(tx - 1, ty) && !wall_at(tx + 1, ty);
+}
+
+static int lamp_at(int tx, int ty)
+{
+    return ((tx + ty * 3) & 3) == 1 && !side_wall(tx, ty);
+}
+
+static u8 tile_variant(u8 tile, int tx, int ty)
+{
+    u32 h;
+    if (s_tile_count <= 8) return tile;      /* an old bank: no variants   */
+    if (s_tile_count >= 65) {
+        if (tile == 1) {
+            if (side_wall(tx, ty)) return 10;
+            if (lamp_at(tx, ty)) return 9;
+            if (((tx + ty) & 3) == 2) return 2;
+            if (((tx + ty) & 3) == 3) return 3;
+        } else if (tile == 4) {
+            int edges = wall_at(tx, ty - 1) + 2 * wall_at(tx - 1, ty)
+                      + 4 * wall_at(tx + 1, ty);
+            if ((edges & 1) && lamp_at(tx, ty - 1)) return 41;
+            if (edges) return (u8)(33 + edges);
+        }
+    }
+    h = ((u32)tx * 73856093u) ^ ((u32)ty * 19349663u);
+    h ^= h >> 13;
+    switch (tile) {
+        case 4: {                            /* floor: 4,5,6,7,8          */
+            /* One cell in eight per wear kind meant the SAME drain or stain
+             * visibly recurred across a room - the eye finds a repeat that
+             * dense immediately.  Plain slab dominates and each wear kind is
+             * one cell in sixteen. */
+            static const u8 v[16] = { 4, 4, 5, 4, 4, 4, 6, 4,
+                                      4, 4, 7, 4, 4, 4, 8, 4 };
+            return v[h & 15];
+        }
+        case 1: {                            /* wall: 1,2,3               */
+            static const u8 v[8] = { 1, 1, 1, 2, 1, 1, 1, 3 };
+            return v[h & 7];
+        }
+        case 21: {                           /* shadowed floor: 21,22,23  */
+            static const u8 v[4] = { 21, 21, 22, 23 };
+            return v[h & 3];
+        }
+        default: return tile;
+    }
+}
+
+/* Only permanent architectural features appear in an unvisited room.
+ * Reuse the same wall/lamp positions before and after the field reveal. */
+static u8 survey_tile(const MapCell *c, int tx, int ty)
+{
+    if (c->flags & TF_DOOR) return 14;
+    if (c->flags & TF_SOLID) {
+        if (side_wall(tx, ty)) return 13;
+        if (lamp_at(tx, ty)) return 16;
+        return (u8)(((tx + ty) & 3) == 2 ? 15 : ((tx + ty) & 3) == 3 ? 24 : 12);
+    }
+    if (wall_at(tx, ty-1) && lamp_at(tx, ty-1)) return 17;
+    switch ((tx * 7 + ty * 13 + (tx ^ ty) / 2) & 15) {
+        case 1: return 18;
+        case 6: return 19;
+        case 10: return 20;
+        default: return 11;
+    }
+}
+
+static u8 remembered_tile(u8 tile, int tx, int ty)
+{
+    switch (tile) {
+        case 1: return (u8)(side_wall(tx, ty) ? 64 : 44);
+        case 21: return 46;
+        case 25: return 47;
+        case 33: return 48;
+        case 42: return 50;
+        case 43: return 51;
+        case 49: return 52;
+        case 57: return 53;
+        case 61: return 54;
+        default: return 45;
+    }
+}
+
 void render_map_viewport(void)
 {
     static u32 s_map_key = 0xFFFFFFFFu;
@@ -821,6 +1363,8 @@ void render_map_viewport(void)
                           ^ ((u32)g_game.cam_ty << 16)
                           ^ ((u32)s_world_gen << 1);
     int vx, vy;
+    int survey = difficulty_mode() <= DIFF_DETECTIVE && s_tiles && s_tile_count >= 65;
+    if (survey) key ^= 0x40000000u;
     for (vy = 0; vy < VIEW_TILES_H; ++vy) {
         for (vx = 0; vx < VIEW_TILES_W; ++vx) {
             MapCell *c = tilemap_cell(g_game.cam_tx + vx, g_game.cam_ty + vy);
@@ -839,18 +1383,25 @@ void render_map_viewport(void)
             int px = VIEW_X + vx * TILE_SIZE;
             int py = VIEW_Y + vy * TILE_SIZE;
             MapCell *c = tilemap_cell(tx, ty);
-            if (c == NULL || c->fog == FOG_UNSEEN) {
+            if (c == NULL || (c->fog == FOG_UNSEEN && !survey)) {
                 pl_rect(s_bg_planes, px, py, TILE_SIZE, TILE_SIZE, 0);
                 continue;
             }
             if (s_tiles != NULL && c->tile < s_tile_count) {
-                if (c->fog == FOG_LIVE) {
-                    /* full tile, no dim: one blit straight into the cache */
-                    const u8 *src = s_tiles + 2 + (u16)c->tile * 128;
+                u8 art;
+                if (c->fog == FOG_UNSEEN) {
+                    art = survey_tile(c, tx, ty);
+                } else if (c->fog == FOG_DIM && s_tile_count >= 65) {
+                    art = remembered_tile(c->tile, tx, ty);
+                } else art = tile_variant(c->tile, tx, ty);
+                if (art >= s_tile_count) art = c->tile;
+                if (c->fog != FOG_DIM || s_tile_count >= 65) {
+                    /* Full and remembered ground both arrive in one blit. */
+                    const u8 *src = s_tiles + 2 + (u16)art * 128;
                     blt_copy(s_bg_planes[0] + py * GROWB + (px >> 3), src,
                              1, 16 * BPLANES, ROWB - 2, 0);
                 } else {
-                    pl_tile(s_bg_planes, px, py, c->tile, 1);
+                    pl_tile(s_bg_planes, px, py, art, 1);
                 }
             } else {
                 pl_rect(s_bg_planes, px, py, TILE_SIZE, TILE_SIZE,
@@ -870,6 +1421,14 @@ void render_map_viewport(void)
 
 /* Dither-tint a tile-aligned 16x16 cell with 'color' at 50% (a checkerboard),
  * so the map tile shows through - used to paint a guard's vision cone. */
+/* Lay a guard's vision over a map cell.  This used to be a 50% checkerboard
+ * across the WHOLE cell, which buried the tile art under flat colour noise -
+ * with three guards on screen the playfield became a red blob and the art
+ * bible's "one red" rule died with it.  It is a 12.5% stipple now: a quarter
+ * of the rows, every fourth pixel, offset per row so the dots do not line up
+ * into stripes.  The cone still reads clearly as a coloured field (it is the
+ * only coloured thing on a grey floor) while the tile underneath stays
+ * legible - and it costs a quarter of the writes it used to. */
 static void tint_tile(int px, int py, u8 color)
 {
     int colb = px >> 3, row, p;
@@ -878,8 +1437,10 @@ static void tint_tile(int px, int py, u8 color)
     for (p = 0; p < BPLANES; ++p) setb[p] = (u8)(((color >> p) & 1) ? 0xFF : 0x00);
     for (row = 0; row < TILE_SIZE; ++row) {
         int dy = py + row, off;
-        u8 m = (u8)((row & 1) ? 0x55 : 0xAA);
+        u8 m;
+        if ((row & 1) != 0) continue;            /* every other row only     */
         if (dy < 0 || dy >= SCREEN_H) continue;
+        m = (u8)((row & 2) ? 0x44 : 0x11);       /* two dots per byte, phased */
         off = dy * GROWB + colb;
         for (p = 0; p < BPLANES; ++p) {
             s_planes[p][off]     = (u8)((s_planes[p][off]     & ~m) | (setb[p] & m));
@@ -965,22 +1526,30 @@ void render_bobs(void)
         int px, py;
         u8 col, frame;
         char lbl[2];
-        if (a->type == ACTOR_NONE || a->state == ST_DEAD) continue;
-        /* Walk animation: a tile change re-arms the stride; the beat decays so
-         * the figure keeps stepping between discrete moves, then stands. */
+        /* ST_DEAD is NO LONGER skipped: bodies stay on the floor (BOB_DOWN).
+         * They are drawn first by the Y-sort's own ordering and a living
+         * figure standing over one reads correctly. */
+        if (a->type == ACTOR_NONE) continue;
+        /* Walk animation: a tile change re-arms the stride for a whole step
+         * period, so the cycle plays continuously WHILE he crosses the tile
+         * and settles to STAND the moment he stops - the pace gate in
+         * actors.c is what finally gave this cycle time to be seen. */
         if (a->tx != s_anim_ptx[i] || a->ty != s_anim_pty[i]) {
-            s_anim_move[i] = 14;
+            s_anim_move[i] = (u8)(actor_step_period(a) + 2);
             s_anim_ptx[i] = a->tx;
             s_anim_pty[i] = a->ty;
         }
-        frame = bob_walk_frame(s_anim_move[i], s_anim_tick, i);
+        frame = bob_walk_frame(a, s_anim_move[i]);
         if (s_anim_move[i]) s_anim_move[i]--;
         if (a->tx < g_game.cam_tx || a->tx >= g_game.cam_tx + VIEW_TILES_W ||
             a->ty < g_game.cam_ty || a->ty >= g_game.cam_ty + VIEW_TILES_H) continue;
         c = tilemap_cell(a->tx, a->ty);
         if (a->type != ACTOR_ROOKIE && (c == NULL || c->fog != FOG_LIVE)) continue;
-        px = VIEW_X + (a->tx - g_game.cam_tx) * TILE_SIZE;
-        py = VIEW_Y + (a->ty - g_game.cam_ty) * TILE_SIZE;
+        /* Sub-tile offset (fix8 pixels): the figure is drawn easing out of the
+         * tile it just left into the one it logically occupies, so a stride
+         * glides instead of snapping 16 px at a time. */
+        px = VIEW_X + (a->tx - g_game.cam_tx) * TILE_SIZE + (a->ox >> 8);
+        py = VIEW_Y + (a->ty - g_game.cam_ty) * TILE_SIZE + (a->oy >> 8);
         switch (a->type) {
             case ACTOR_ROOKIE:      col = 8;  break;
             case ACTOR_GUARD:       col = 11; break;
@@ -1003,7 +1572,8 @@ void render_bobs(void)
             {
                 u8 idx = (u8)((etype * SPRITE_DIRS + bob_facing(a->dir))
                               * SPRITE_FRAMES + frame);
-                pl_bob(s_planes, px, py, idx);
+                pl_bob_clip(s_planes, px, py, idx,
+                            VIEW_X, VIEW_X + VIEW_W, VIEW_Y, VIEW_Y + VIEW_H);
             }
         } else {
             render_rect(px + 2, py + 2, 12, 12, col); /* fallback marker        */
@@ -1012,7 +1582,12 @@ void render_bobs(void)
             lbl[1] = 0;
             render_text(px + 4, py + 4, lbl, col);
         }
-        {
+        /* No facing pip on a real sprite: the BOB bank already draws each
+         * figure FACING (four directions x three frames), so stamping a flat
+         * 3x3 white block onto it every frame only welded a detached blob to
+         * a carefully outlined silhouette.  The fallback marker, which has no
+         * facing art of its own, still gets one. */
+        if (s_sprites == NULL || a->type >= s_sprite_count) {
             int nx = px + 6, ny = py + 6;
             if (a->dir == DIR_N || a->dir == DIR_NE || a->dir == DIR_NW) ny = py + 1;
             if (a->dir == DIR_S || a->dir == DIR_SE || a->dir == DIR_SW) ny = py + 13;
@@ -1020,22 +1595,31 @@ void render_bobs(void)
             if (a->dir == DIR_W || a->dir == DIR_NW || a->dir == DIR_SW) nx = px + 1;
             render_rect(nx, ny, 3, 3, 15);
         }
-        if (a->state == ST_ALERT || a->state == ST_CHASING) {
-            render_rect(px + 1, py + 1, 14, 1, 12);
-            render_rect(px + 1, py + 14, 14, 1, 12);
-        } else if (a->state == ST_SEARCHING) {
-            render_rect(px + 1, py + 1, 14, 1, 10);
-            render_rect(px + 1, py + 14, 14, 1, 10);
+        /* Alert state reads as corner ticks, not as two full-width bars
+         * boxing the figure in - the silhouette stays the thing you look at. */
+        if (px >= VIEW_X && px + 16 <= VIEW_X + VIEW_W &&
+            py >= VIEW_Y && py + 16 <= VIEW_Y + VIEW_H &&
+            (a->state == ST_ALERT || a->state == ST_CHASING ||
+             a->state == ST_SEARCHING)) {
+            u8 sc = (u8)(a->state == ST_SEARCHING ? 10 : 12);
+            render_rect(px + 1, py, 4, 1, sc);
+            render_rect(px + 11, py, 4, 1, sc);
+            render_rect(px + 1, py + 15, 4, 1, sc);
+            render_rect(px + 11, py + 15, 4, 1, sc);
         }
     }
     if (g_game.sel_tx >= g_game.cam_tx && g_game.sel_tx < g_game.cam_tx + VIEW_TILES_W &&
         g_game.sel_ty >= g_game.cam_ty && g_game.sel_ty < g_game.cam_ty + VIEW_TILES_H) {
         int px = VIEW_X + (g_game.sel_tx - g_game.cam_tx) * TILE_SIZE;
         int py = VIEW_Y + (g_game.sel_ty - g_game.cam_ty) * TILE_SIZE;
-        render_rect(px, py, TILE_SIZE, 1, 15);
-        render_rect(px, py + TILE_SIZE - 1, TILE_SIZE, 1, 15);
-        render_rect(px, py, 1, TILE_SIZE, 15);
-        render_rect(px + TILE_SIZE - 1, py, 1, TILE_SIZE, 15);
+        int k;
+        /* Split finder brackets leave the actor's head and feet exposed. */
+        for (k = 0; k < 4; ++k) {
+            int x = px + ((k & 1) ? 15 : 0);
+            int y = py + ((k & 2) ? 15 : 0);
+            render_rect(x - ((k & 1) ? 4 : 0), y, 5, 1, 15);
+            render_rect(x, y - ((k & 2) ? 4 : 0), 1, 5, 15);
+        }
     }
 }
 
@@ -1070,6 +1654,27 @@ static void radar_stage_pset(int x, int y, u8 c)
     }
 }
 
+/* The same half-open bounds as the plaque below. The bezel consumes clicks
+ * so it never sends an order to the patch of floor hidden underneath. */
+int render_radar_pick(int x, int y, int *tx, int *ty)
+{
+    int mw = g_game.map_w, mh = g_game.map_h;
+    int rw = BW_MIN(mw, RADAR_MAX_W), rh = BW_MIN(mh, RADAR_MAX_H);
+    int px = x - (VIEW_X + VIEW_W - RADAR_PLAQ_W), py = y - VIEW_Y - 2;
+    const MapCell *c;
+    if (!mw || !mh || px < 0 || px >= RADAR_PLAQ_W || py < 0 || py >= rh + 4)
+        return 0;
+    px -= (RADAR_PLAQ_W - rw) >> 1;
+    py -= 2;
+    if (px < 0 || py < 0 || px >= rw || py >= rh) return -1;
+    *tx = px * mw / rw;
+    *ty = py * mh / rh;
+    c = tilemap_cell(*tx, *ty);
+    if (!c || (c->fog == FOG_UNSEEN && difficulty_mode() > DIFF_DETECTIVE))
+        return -1;
+    return 1;
+}
+
 void render_radar(void)
 {
     int mw = g_game.map_w, mh = g_game.map_h;
@@ -1087,7 +1692,9 @@ void render_radar(void)
     if (s_radar_dirty) {                       /* recompose the plaque    */
         s_radar_dirty = 0;
         for (py = 0; py < plaq_h; ++py)        /* bezel plate             */
-            for (px = 0; px < RADAR_PLAQ_W; ++px) radar_stage_pset(px, py, 3);
+            for (px = 0; px < RADAR_PLAQ_W; ++px)
+                radar_stage_pset(px, py, (u8)((py == 0 || py == plaq_h - 1 ||
+                                  px == 0 || px == RADAR_PLAQ_W - 1) ? 3 : 2));
         for (py = 0; py < rh + 2; ++py)        /* inner frame             */
             for (px = 0; px < rw + 2; ++px)
                 radar_stage_pset(rx - plaq_x - 1 + px, 1 + py,
@@ -1097,8 +1704,12 @@ void render_radar(void)
             for (px = 0; px < rw; ++px) {
                 MapCell *c = tilemap_cell(px * mw / rw, py * mh / rh);
                 u8 col;
-                if (c == NULL || c->fog == FOG_UNSEEN) continue;
-                if (c->flags & TF_EXIT)          col = 15;
+                if (c == NULL) continue;
+                if (c->fog == FOG_UNSEEN) {
+                    if (difficulty_mode() > DIFF_DETECTIVE) continue;
+                    col = (c->flags & TF_EXIT) ? 8 : (c->flags & TF_DOOR) ? 10 :
+                          (c->flags & TF_SOLID) ? 4 : 1;
+                } else if (c->flags & TF_EXIT)          col = 15;
                 else if (c->flags & TF_EVIDENCE) col = 10;
                 else if (c->flags & TF_DOOR)     col = 9;
                 else if (c->flags & TF_SOLID)    col = 3;
@@ -1114,10 +1725,9 @@ void render_radar(void)
 
     {   /* Live sweep beam: a dim green column scanning the map window - the
          * surveillance rig is running, not a still picture. */
-        static u16 sweep;
-        int sx = rx + (int)((sweep >> 1) % (u16)rw);
+        int sx = rx + (int)((s_radar_sweep >> 1) % (u16)rw);
         int sy;
-        sweep++;
+        s_radar_sweep++;
         for (sy = 0; sy < rh; ++sy) pl_pset(s_planes, sx, ry + sy, 6);
     }
 
@@ -1134,6 +1744,11 @@ void render_radar(void)
             case ACTOR_SUSPECT:                       col = 10; break;
             default:                                  col = 14; break;
         }
+        if (a->type == ACTOR_ROOKIE) {
+            int x = rx + a->tx * rw / mw, y = ry + a->ty * rh / mh;
+            pl_pset(s_planes, x - 1, y, 8); pl_pset(s_planes, x + 1, y, 8);
+            pl_pset(s_planes, x, y - 1, 8); pl_pset(s_planes, x, y + 1, 8);
+        }
         pl_pset(s_planes, rx + a->tx * rw / mw, ry + a->ty * rh / mh, col);
     }
 }
@@ -1144,17 +1759,25 @@ void render_map_ambience(void)
 {
     static const u8 ev_pulse[8] = { 15, 15, 10, 10, 9, 10, 10, 15 };  /* pale->amber */
     static const u8 ex_pulse[8] = { 8, 8, 7, 7, 6, 7, 7, 8 };         /* green glow  */
-    static u16 tick;
     u8 phase;
     int vx, vy;
-    tick++;
-    phase = (u8)((tick >> 2) & 7);
+    s_amb_tick++;
+    phase = (u8)((s_amb_tick >> 2) & 7);
     for (vy = 0; vy < VIEW_TILES_H; ++vy)
         for (vx = 0; vx < VIEW_TILES_W; ++vx) {
             MapCell *c = tilemap_cell(g_game.cam_tx + vx, g_game.cam_ty + vy);
             int px, py;
             u8 col;
             if (c == NULL || c->fog != FOG_LIVE) continue;
+            if ((c->flags & TF_DOOR) &&
+                door_blocks(g_game.cam_tx + vx, g_game.cam_ty + vy)) {
+                px = VIEW_X + vx * TILE_SIZE;
+                py = VIEW_Y + vy * TILE_SIZE;
+                render_rect(px + 5, py + 4, 6, 5, 15);
+                render_rect(px + 6, py + 5, 4, 4, 0);
+                render_rect(px + 4, py + 8, 8, 5, 12);
+                render_rect(px + 7, py + 9, 2, 3, 0);
+            }
             if (!(c->flags & (TF_EVIDENCE | TF_EXIT))) continue;
             px = VIEW_X + vx * TILE_SIZE;
             py = VIEW_Y + vy * TILE_SIZE;
@@ -1174,13 +1797,12 @@ void render_map_ambience(void)
  * the van has never seen (no intel leaks). */
 void render_order_marker(void)
 {
-    static u16 tick;
     Actor *r = actor_rookie();
     RookieState *rk = &g_game.rookie;
     MapCell *c;
     int px, py, o;
     u8 col;
-    tick++;
+    s_mark_tick++;
     if (r == NULL || r->state == ST_DEAD) return;
     if (rk->active_cmd == CMD_NONE || rk->active_cmd == CMD_WAIT ||
         rk->active_cmd == CMD_HIDE) return;
@@ -1194,7 +1816,7 @@ void render_order_marker(void)
 
     px = VIEW_X + (r->target_tx - g_game.cam_tx) * TILE_SIZE;
     py = VIEW_Y + (r->target_ty - g_game.cam_ty) * TILE_SIZE;
-    o = 1 + (int)((tick >> 2) & 3);            /* corners breathe 1..4 px */
+    o = 1 + (int)((s_mark_tick >> 2) & 3);            /* corners breathe 1..4 px */
     col = (u8)((rk->active_cmd == CMD_MOVE ||
                 rk->active_cmd == CMD_RETREAT) ? 15 : 10);
 
@@ -1213,13 +1835,13 @@ void render_order_marker(void)
  * The camera feed is a phosphor CRT: a dim background carries dark scanlines,
  * and video static (bright specks) climbs with suspicion and snows over a lost
  * signal.  The static is an LFSR that advances each frame (so it shimmers) yet
- * is deterministic, so it verifies on the host. */
-static u16 s_crt_seed = 0xACE1;
-
+ * is deterministic, so it verifies on the host.  (s_crt_seed itself lives up
+ * with the bake harness, which has to re-seed it to compare like with like.) */
 static u16 crt_rand(void)
 {
     s_crt_seed = (u16)((s_crt_seed >> 1) ^ (u16)((0u - (s_crt_seed & 1u)) & 0xB400u));
-    return s_crt_seed;
+    /* Consecutive raw LFSR values draw long diagonal streaks. */
+    return (u16)((s_crt_seed << 8) ^ (s_crt_seed >> 5) ^ s_crt_seed);
 }
 
 static void render_crt_scanlines(int x, int y, int w, int h)
@@ -1235,48 +1857,46 @@ static void render_crt_noise(int x, int y, int w, int h, int specks)
     if (w <= 0 || h <= 0) return;
     blit_sync();
     for (i = 0; i < specks; ++i) {         /* single pixels: skip rect clip */
-        int nx = x + (int)(crt_rand() % (u16)w);
-        int ny = y + (int)(crt_rand() % (u16)h);
+        /* (rand * span) >> 16 lands in [0,span) with a single mulu - the
+         * modulo form compiled to two __divs calls per speck, and the van
+         * blackout draws 250 specks a frame. */
+        int nx = x + (int)(((u32)crt_rand() * (u32)w) >> 16);
+        int ny = y + (int)(((u32)crt_rand() * (u32)h) >> 16);
         pl_pset(s_planes, nx, ny, (u8)((crt_rand() & 2u) ? 15 : 5));
     }
 }
 
 void render_panel_camera(void)
 {
-    Actor *rk = actor_rookie();
-    Actor *subj = NULL;
+    int filed;
+    Actor *subj = command_photo_subject(g_game.sel_tx, g_game.sel_ty, &filed);
     int fx = ZM2_X + 2, fy = ZM2_Y + 10, fw = ZM2_W - 4, fh = ZM2_H - 12;
     int specks;
-    u8 i, subj_idx = 0;
-    render_rect(fx, fy, fw, fh, 1);                 /* dim phosphor background */
-    render_crt_scanlines(fx, fy, fw, fh);
-    render_text(ZM2_X + 4, ZM2_Y + 1, "CAM 2", 9);
-    if (rk != NULL) {
-        for (i = 0; i < MAX_ACTORS; ++i) {
-            Actor *a = &g_game.actors[i];
-            if (a->type == ACTOR_SUSPECT && a->state != ST_DEAD &&
-                tilemap_los(rk->tx, rk->ty, a->tx, a->ty)) {
-                subj = a; subj_idx = i; break;
-            }
-        }
+    u8 subj_idx, want = 0;
+    subj_idx = subj ? (u8)(subj - g_game.actors) : 0;
+    if (subj != NULL && s_portraits != NULL &&
+        s_portrait_count > PORTRAIT_SUSPECT_BASE) {
+        u8 nvar = (u8)(s_portrait_count - PORTRAIT_SUSPECT_BASE);
+        want = (u8)(PORTRAIT_SUSPECT_BASE + (subj_idx % nvar) + 1);
     }
+    /* The face first, then the readout over it.  Order matters: the bake only
+     * touches the screen on the tick the subject CHANGES, so anything drawn
+     * before it would survive on skip ticks and be erased on bake ticks - the
+     * frame would differ depending on how long the subject had been there. */
+    portrait_bake(PBAKE_CAM, fx + 4, fy + 2, want, fy);
     if (subj != NULL) {
-        /* The target's face on the monitor (scanlines show around it), or the
-         * plain readout if no portrait bank is bound. */
-        if (s_portraits != NULL && s_portrait_count > PORTRAIT_SUSPECT_BASE) {
-            u8 nvar = (u8)(s_portrait_count - PORTRAIT_SUSPECT_BASE);
-            pl_portrait(fx + 4, fy + 2,
-                        (u8)(PORTRAIT_SUSPECT_BASE + (subj_idx % nvar)));
+        if (want != 0) {
             render_text(fx + 42, fy + 8, "SUBJECT", 10);
-            render_text(fx + 42, fy + 18, "IN FRAME", 15);
-        } else {
+            render_text(fx + 42, fy + 18, filed ? "ON FILE" : "IN FRAME", (u8)(filed ? 8 : 15));
+        } else {                        /* no portrait bank: plain readout */
             render_text(ZM2_X + 6, ZM2_Y + 18, "SUBJECT", 10);
-            render_text(ZM2_X + 6, ZM2_Y + 28, "IN FRAME", 15);
+            render_text(ZM2_X + 6, ZM2_Y + 28, filed ? "ON FILE" : "IN FRAME", (u8)(filed ? 8 : 15));
         }
         specks = g_game.alarm / 12;                 /* interference w/ suspicion */
     } else {
-        render_text(ZM2_X + 6, ZM2_Y + 24, "NO SIGNAL", 3);
-        specks = 50;                                /* snow on a lost signal */
+        render_text(ZM2_X + 16, ZM2_Y + 18, "NO SUBJECT", 5);
+        render_text(ZM2_X + 16, ZM2_Y + 31, "SCAN FACES", 7);
+        specks = 0;                                /* snow on a lost signal */
     }
     render_crt_noise(fx, fy, fw, fh, specks);       /* video static on top */
 }
@@ -1292,9 +1912,16 @@ void render_panel_wire(void)
     u8 nch = wire_channel_count();
     u8 i;
     int ty = ZWIRE_Y + 31;
+    u8 traffic = wire_traffic();
+    u8 swept = wire_swept();
+    const WireLine *next = difficulty_mode() <= DIFF_DETECTIVE ?
+                           wire_next_required() : NULL;
 
-    render_rect(ZWIRE_X + 2, ZWIRE_Y + 10, ZWIRE_W - 4, ZWIRE_H - 12, 0);
-    render_text(ZWIRE_X + 4, ZWIRE_Y + 1, "WIRE", 9);
+    /* No background clear: draw_bezel already painted this feed area black
+     * INTO THE CHROME BACKGROUND, and render_begin_frame's whole-screen
+     * restore blit delivers it every frame for free.  Re-clearing it by CPU
+     * cost ~6,600 plane-byte writes a frame for pixels that were already
+     * exactly these pixels. */
 
     if (nch == 0) {
         render_text(ZWIRE_X + 24, ZWIRE_Y + 28, "NO CONSOLE", 3);
@@ -1305,7 +1932,7 @@ void render_panel_wire(void)
     for (i = 0; i < MAX_WIRE_CHANNELS; ++i) {
         int x = ZWIRE_X + 7 + i * 30;
         const WireChannel *ch = wire_channel(i);
-        u8 col = 2;
+        u8 col = 4;
         buf[0] = 'C'; buf[1] = (char)('1' + i); buf[2] = 0;
         if (ch != NULL) {
             col = ch->burned ? 4                /* burned: found and dead */
@@ -1319,6 +1946,10 @@ void render_panel_wire(void)
                 : (u8)(ch->state == WS_LIVE ? 15 : 5);
         }
         render_text(x, ZWIRE_Y + 12, buf, col);
+        if (swept == i || (traffic & (1u << i))) {
+            int h = 2 + (int)((g_game.mission_clock >> 1) & 3u);
+            render_rect(x + 21, ZWIRE_Y + 18 - h, 2, h, swept == i ? 12 : 8);
+        }
     }
 
     /* Transport row: REC lamp (blinks while rolling) + signal quality. */
@@ -1326,10 +1957,10 @@ void render_panel_wire(void)
         if ((g_game.mission_clock >> 3) & 1u) {
             render_rect(ZWIRE_X + 7, ZWIRE_Y + 23, 5, 5, 12);
         }
-        render_text(ZWIRE_X + 15, ZWIRE_Y + 22, "REC", 12);
+        render_text(ZWIRE_X + 16, ZWIRE_Y + 22, "REC", 12);
     } else {
         render_rect(ZWIRE_X + 7, ZWIRE_Y + 23, 5, 5, 2);
-        render_text(ZWIRE_X + 15, ZWIRE_Y + 22, "REC", 7);
+        render_text(ZWIRE_X + 16, ZWIRE_Y + 22, "REC", 7);
     }
     ln = wire_active_line();
     {
@@ -1338,59 +1969,89 @@ void render_panel_wire(void)
         const WireChannel *mc = wire_channel(wire_monitored());
         if (mc != NULL && mc->kind == WK_BODY) {
             u8 sig = wire_body_signal(wire_monitored());
-            render_text(ZWIRE_X + 46, ZWIRE_Y + 22, "R", 7);
+            render_text(ZWIRE_X + 48, ZWIRE_Y + 22, "R", 7);
             gauge(ZWIRE_X + 56, ZWIRE_Y + 22, 64, 6, sig, 255, 5,
                   (u8)(sig == 0 ? 4 : sig < SIGNAL_CLEAR ? 10 : 8));
         } else {
-            render_text(ZWIRE_X + 46, ZWIRE_Y + 22, "Q", 7);
+            render_text(ZWIRE_X + 48, ZWIRE_Y + 22, "Q", 7);
             gauge(ZWIRE_X + 56, ZWIRE_Y + 22, 64, 6, ln != NULL ? ln->quality : 0,
                   METER_MAX, 5,
                   (u8)(ln != NULL && ln->quality < WIRE_Q_CLEAR ? 10 : 8));
         }
     }
 
-    /* Live transcript: typewriter reveal, wrapped to three 15-char rows. */
-    if (ln != NULL) {
-        char disp[WIRE_TEXT_MAX + 1];
-        int n = wire_line_display(ln, disp, WIRE_TEXT_MAX);
-        int row, off = 0;
-        for (row = 0; row < 3 && off < n; ++row) {
-            char seg[16];
-            int k = 0;
-            while (k < 15 && disp[off + k] != 0) {
-                seg[k] = disp[off + k];
-                k++;
-            }
-            seg[k] = 0;
-            render_text(ZWIRE_X + 6, ty + row * 9, seg,
-                        (u8)((ln->flags & WLF_MARKED) ? 15 : 10));
-            off += k;
+    /* The header belongs to the most urgent cue. Speech always has three
+     * rows. A fourth wrapped line scrolls in instead of losing its end. */
+    if (wire_sweep_active()) {
+        char sb[] = "C- [D]  00";
+        u16 s = wire_sweep_secs();
+        if (swept != ID_NONE) sb[1] = (char)('1' + swept);
+        sb[8] = (char)('0' + (s / 10) % 10);
+        sb[9] = (char)('0' + s % 10);
+        render_text(236, ZWIRE_Y + 1, sb, 12);
+    } else if (next && next != ln &&
+               g_game.mission_clock / TICKS_PER_SEC >= next->t_start) {
+        char alert[] = "C1 ON AIR";
+        alert[1] = (char)('1' + next->chan);
+        render_text(240, ZWIRE_Y + 1, alert, 12);
+    } else if (ln != NULL && ln->elem != ID_NONE) {
+        u16 need = wire_goal(ln);
+        if (ln->captured) render_text(252, ZWIRE_Y + 1, "FILED", 8);
+        else if (need > 0) {
+            int fill = (int)((u32)ln->rec_ticks * 48u / need);
+            render_text(236, ZWIRE_Y + 1, wire_recording() ? "REC" : "GO!", 12);
+            render_rect(266, ZWIRE_Y + 3, 48, 4, 3);
+            if (fill) render_rect(266, ZWIRE_Y + 3, fill, 4, 10);
         }
+    } else if (next) {
+        char cue[] = "C1 -00:00";
+        u16 left = (u16)(next->t_start - g_game.mission_clock / TICKS_PER_SEC);
+        cue[1] = (char)('1' + next->chan);
+        fmt_time(cue + 4, left);
+        render_text(240, ZWIRE_Y + 1, cue, (u8)(left <= 10 ? 10 : 15));
+    } else if (traffic) {
+        render_text(244, ZWIRE_Y + 1, "TRAFFIC", 8);
+    }
+    if (ln != NULL) {
+        char disp[WIRE_TEXT_MAX + 1], rows[3][16];
+        int n = wire_line_display(ln, disp, WIRE_TEXT_MAX);
+        int nr = 0, off = 0, j;
+        while (nr < 3 && off < n) {
+            u8 skip = 0;
+            int k = (int)van_wrap_take(disp + off, 15, &skip);
+            /* Keep the speaker attached to even the longest wire. Only
+             * split a word if soft wrapping would lose the first row. */
+            if (n - off - skip > (2 - nr) * 15) {
+                k = n - off < 15 ? n - off : 15;
+                skip = (u8)k;
+            }
+            if (k <= 0) break;
+            for (j = 0; j < k; ++j) rows[nr][j] = disp[off + j];
+            rows[nr++][k] = 0;
+            off += skip;
+            while (disp[off] == ' ') off++;
+        }
+        for (j = 0; j < 3; ++j)
+            render_text_baked(ZWIRE_X + 4, ty + j * 9, 120, 0,
+                              j < nr ? rows[j] : "",
+                              (u8)((ln->flags & WLF_MARKED) ? 15 : 10));
     } else {
         const WireChannel *mc = wire_channel(wire_monitored());
-        const char *msg;
+        const char *msg, *tip;
         if (mc != NULL && mc->burned) {
-            msg = "CHANNEL BURNED.";
+            msg = "CHANNEL BURNED"; tip = "SWITCH CHANNEL";
         } else if (mc != NULL && !mc->powered) {
-            msg = "DARK. PRESS D TO HEAR";
-        } else if (mc != NULL && mc->kind == WK_BODY) {
-            msg = (mc->state == WS_LIVE) ? "RELAY OK. LISTENING" : "RELAY LOST-CLOSE IN";
+            msg = "DARK"; tip = "D TO RESTORE";
+        } else if (mc != NULL && mc->kind == WK_BODY && mc->state != WS_LIVE) {
+            msg = "RELAY LOST"; tip = "MOVE CLOSER";
+        } else if (mc != NULL && mc->state == WS_LIVE) {
+            msg = "NO VOICES"; tip = wire_recording() ? "STOP WITH SPACE" : "SPACE TO RECORD";
         } else {
-            msg = (mc != NULL && mc->state == WS_LIVE) ? "CARRIER. NO VOICES." : "CHANNEL DEAD.";
+            msg = "NO CARRIER"; tip = "B TO PLANT BUG";
         }
-        render_text(ZWIRE_X + 6, ty, msg, 3);
-    }
-
-    /* A bug sweep in progress: a blinking countdown warning to go dark. */
-    if (wire_sweep_active()) {
-        char sb[12];
-        u16 s = wire_sweep_secs();
-        sb[0] = 'S'; sb[1] = 'W'; sb[2] = 'E'; sb[3] = 'E'; sb[4] = 'P';
-        sb[5] = ' '; sb[6] = (char)('0' + (s / 10) % 10);
-        sb[7] = (char)('0' + s % 10); sb[8] = 'S'; sb[9] = 0;
-        if ((g_game.mission_clock >> 3) & 1u) {
-            render_text(ZWIRE_X + 6, ty + 18, sb, 12);   /* blink amber-red */
-        }
+        render_text_baked(ZWIRE_X + 4, ty, 120, 0, msg, 5);
+        render_text_baked(ZWIRE_X + 4, ty + 9, 120, 0, "", 7);
+        render_text_baked(ZWIRE_X + 4, ty + 18, 120, 0, tip, 7);
     }
 }
 
@@ -1410,10 +2071,12 @@ void render_panel_vitals(void)
     int px = ZM3_X + 6, py = ZM3_Y + 13;           /* portrait top-left */
     int mx = ZM3_X + 44, bx = ZM3_X + 68, bw = ZM3_W - 74;
     u8 nerve = sparrow_nerve(rk);                  /* 255 - stress: falls as he frays */
-    render_rect(ZM3_X + 2, ZM3_Y + 10, ZM3_W - 4, ZM3_H - 12, 0);
+    /* No background clear: the chrome background already holds this feed
+     * area black and the restore blit delivers it every frame (see the note
+     * in render_panel_wire). */
     /* His callsign, not a job title - he's a person now.  A wound rides in the
      * header so the player never forgets he's carrying one. */
-    render_text(ZM3_X + 4, ZM3_Y + 1, sparrow_callsign(), 9);
+    render_text_baked(ZM3_X + 4, ZM3_Y + 1, 56, 2, sparrow_callsign(), 10);
     if (rk->flags & RKF_INJURED) {
         render_text(ZM3_X + 64, ZM3_Y + 1, "WOUNDED",
                     (u8)(((g_game.mission_clock >> 3) & 1u) ? 12 : 11));
@@ -1423,29 +2086,33 @@ void render_panel_vitals(void)
     if (s_portraits != NULL && s_portrait_count > 0) {
         u8 f = rookie_face(rk);
         if (f >= s_portrait_count) f = 0;
-        render_rect(px - 1, py - 1, PORTRAIT_W + 2, PORTRAIT_H + 2, 3);
-        render_rect(px, py, PORTRAIT_W, PORTRAIT_H, 0);
-        pl_portrait(px, py, f);
+        portrait_bake(PBAKE_VITALS, px, py, (u8)(f + 1), -1);
     }
 
     /* The three dials (doc 03): NERVE (how close to breaking), TRUST, and
      * INSTINCT as a single word - what he's good at without you. */
-    render_text(mx, ZM3_Y + 13, "NRV", 7);
     gauge(bx, ZM3_Y + 13, bw, 6, nerve, METER_MAX, 5,
           (u8)(nerve < 64 ? 12 : nerve < 128 ? 10 : 8));
-    render_text(mx, ZM3_Y + 22, "TRS", 7);
     gauge(bx, ZM3_Y + 22, bw, 6, rk->trust, METER_MAX, 5, 8);
-    render_text(mx, ZM3_Y + 31, "INS", 7);
-    render_text(bx + 4, ZM3_Y + 31, sparrow_instinct_word(rk), 14);
+    render_text_baked(bx + 4, ZM3_Y + 31, 56, 0, sparrow_instinct_word(rk), 14);
+
+    if (rk->active_cmd != CMD_NONE) {
+        u8 fill = command_progress();
+        if (fill) render_rect(bx + 2, ZM3_Y + 50, fill, 1, 8);
+    }
 
     /* One status row: the live order, or a volunteered hunch while idle. */
     if (rk->active_cmd != CMD_NONE) {
-        render_text(mx, ZM3_Y + 41, "ORDER", 7);
-        render_text(bx + 6, ZM3_Y + 41, command_name(rk->active_cmd),
+        /* Three-letter tags, like NRV/TRS/INS above: a five-letter label ran
+         * from x=236 to 276 while the value started at 266, so the label was
+         * overwritten mid-word and the longest order ("RETREAT") ran off the
+         * right edge of the panel. */
+        render_text(mx, ZM3_Y + 41, "ORD", 7);
+        render_text(bx + 2, ZM3_Y + 41, command_name(rk->active_cmd),
                     (u8)((rk->flags & RKF_PANIC) ? 12 : 15));
     } else if (rk->last_suggest != CMD_NONE) {
-        render_text(mx, ZM3_Y + 41, "HUNCH", 10);
-        render_text(bx + 6, ZM3_Y + 41, command_name(rk->last_suggest), 10);
+        render_text(mx, ZM3_Y + 41, "HUN", 10);
+        render_text(bx + 2, ZM3_Y + 41, command_name(rk->last_suggest), 10);
     }
 }
 
@@ -1462,16 +2129,24 @@ static const char *k_obj_short[OBJ_TYPE_COUNT] = {
 void render_panel_objectives(void)
 {
     int y = ZM4_Y + 10;                             /* first row baseline (178) */
-    u8 i, shown = 0;
-    render_rect(ZM4_X + 2, ZM4_Y + 10, ZM4_W - 4, 32, 0);
-    render_text(ZM4_X + 4, ZM4_Y + 1, "OBJECTIVES", 9);
+    u8 i, shown = 0, pass, visible = 0;
+    for (i = 0; i < g_game.hdr.objective_count; ++i)
+        if (!(g_game.objectives[i].flags & OF_HIDDEN)) ++visible;
+    /* No background clear: the chrome background already holds this feed
+     * area black and the restore blit delivers it every frame (see the note
+     * in render_panel_wire). */
+    /* On long jobs let unresolved orders displace ticked boxes. On short
+     * jobs keep the original row positions, even when the order completes. */
+    for (pass = 0; pass < (visible > 4 ? 2 : 1) && shown < 4; ++pass)
     for (i = 0; i < g_game.hdr.objective_count && shown < 4; ++i) {
         Objective *o = &g_game.objectives[i];
         u8 opt = (u8)(!(o->flags & OF_REQUIRED));
         const char *nm;
         u8 col;
-        if (o->flags & OF_HIDDEN) continue;         /* not on the board yet */
-        nm = o->type < OBJ_TYPE_COUNT ? k_obj_short[o->type] : "?";
+        if (o->flags & OF_HIDDEN) continue;
+        if (visible > 4 && (o->state == 1) != pass) continue;
+        nm = g_game.caption[i][0] ? g_game.caption[i] :
+             o->type < OBJ_TYPE_COUNT ? k_obj_short[o->type] : "?";
         if (o->state == 1) {                        /* done */
             render_rect(ZM4_X + 6, y, 7, 7, 8);
             render_rect(ZM4_X + 8, y + 2, 3, 3, 15);
@@ -1480,30 +2155,77 @@ void render_panel_objectives(void)
             render_rect(ZM4_X + 6, y, 7, 7, 12);
             col = 12;
         } else {                                    /* pending */
-            render_rect(ZM4_X + 6, y, 7, 7, 3);
+            render_rect(ZM4_X + 6, y, 7, 7, 4);
             render_rect(ZM4_X + 7, y + 1, 5, 5, 0);
             col = (u8)(opt ? 7 : 14);
         }
-        render_text(ZM4_X + 18, y, nm, col);
-        if (opt) render_text(ZM4_X + 150, y, "OPT", 6);
+        /* Baked: an objective's name and its OPT tag change when the mission
+         * state changes, not twenty-five times a second. */
+        render_text_baked(ZM4_X + 18, y, 128, 0, nm, col);
+        render_text_baked(ZM4_X + 150, y, 24, 0, opt ? "OPT" : "", 5);
         y += 8;
         shown++;
     }
-    if (shown == 0) render_text(ZM4_X + 18, y, "--", 3);
+    /* Blank the rows below the last live objective, so a completed board does
+     * not leave a previous tenant's baked text behind. */
+    while (shown < 4) {
+        render_text_baked(ZM4_X + 18, y, 128, 0, shown == 0 ? "--" : "", 3);
+        render_text_baked(ZM4_X + 150, y, 24, 0, "", 6);
+        y += 8;
+        shown++;
+    }
 }
 
 void render_panel_log(void)
 {
     u8 r, start;
-    render_rect(ZM4_X + 2, ZM4_Y + 42, ZM4_W - 4, ZM4_H - 44, 0);
+    /* No background clear: the chrome background already holds this feed
+     * area black and the restore blit delivers it every frame (see the note
+     * in render_panel_wire). */
     render_rect(ZM4_X + 2, ZM4_Y + 42, ZM4_W - 4, 1, 3);   /* rule under objs */
-    render_text(ZM4_X + 4, ZM4_Y + 44, "LOG", 9);
-    /* Only the newest lines fit beneath the objective tracker. */
-    start = (MAX_LOG_LINES > 5) ? (u8)(MAX_LOG_LINES - 5) : 0;
+    /* Only the newest lines fit beneath the objective tracker.  FOUR rows at
+     * the font's own 8px pitch: five rows at 7px overlapped each other by a
+     * scanline and pushed the last one off the bottom of the screen. */
+    start = (MAX_LOG_LINES > 4) ? (u8)(MAX_LOG_LINES - 4) : 0;
     for (r = start; r < MAX_LOG_LINES; ++r) {
         const char *line = van_log_line(r);
-        if (line[0] != 0)
-            render_text(ZM4_X + 4, ZM4_Y + 54 + (r - start) * 7, line, 7);
+        render_text_baked(ZM4_X + 4, ZM4_Y + 54 + (r - start) * 8,
+                          184, 0, line, 7);
+    }
+}
+
+/* The menu pages' shared copper dressing - "the case room under the desk
+ * lamp".  A metal sweep down the header plate (colour 9) and a slow warm-to-
+ * cold gradient through the dithered wall (colour 1, which the full-page
+ * dither mixes with black, so the whole wall breathes with it).  Pure copper:
+ * zero CPU, zero blitter, and the host screenshot decoder reproduces it. */
+/* Shared stationery. Use only background registers in the copper list:
+ * changing ink 9 on a scanline used to darken labels throughout the page. */
+static void menu_header(const char *title, const char *tag)
+{
+    static const CopperBand room[6] = {
+        {  0, 1, 0x123 }, { 58, 1, 0x113 }, { 98, 1, 0x112 },
+        {156, 1, 0x112 }, {192, 1, 0x012 }, {224, 1, 0x001 }
+    };
+    int n = 0;
+    while (tag[n]) n++;
+    render_set_copper_bands(room, 6);
+    render_clear(1);
+    render_rect(0, 0, 320, 14, 2);
+    render_rect(0, 13, 320, 1, 10);
+    render_rect(6, 2, 4, 9, 12);
+    render_rect(11, 2, 2, 9, 11);
+    render_text(20, 3, title, 15);
+    render_text(310 - n*8, 3, tag, 10);
+}
+
+static void meter_strip(int x, int y, int w, u8 value, u8 ink)
+{
+    int fill = (int)((value * w + 127) / 255);
+    render_rect(x, y, w, 4, 3);
+    if (fill) {
+        render_rect(x, y, fill, 4, ink);
+        render_rect(x, y, fill, 1, 15);
     }
 }
 
@@ -1515,25 +2237,13 @@ void render_debrief(void)
     u8 rescol = (u8)(result == RESULT_SUCCESS ? 8 : result == RESULT_PARTIAL ? 10 : 12);
     u8 vcol = (u8)(verdict == VERDICT_AIRTIGHT || verdict == VERDICT_SOLID ? 8 :
                    verdict == VERDICT_WEAK ? 10 : 12);
-    u8 i, row = 0;
-
-    /* Dark case-room wall + a stamped header plate. */
-    render_clear(0);
-    render_dither(0, 0, SCREEN_W, SCREEN_H, 1, 0);
-    render_rect(0, 0, SCREEN_W, 13, 9);
-    render_rect(0, 12, SCREEN_W, 1, 10);
-    render_rect(0, 13, SCREEN_W, 1, 0);
-    render_text(6, 3, "AFTER-ACTION REPORT", 0);
-    render_frame(222, 1, 92, 11, 0, 12, 11);            /* a red CASE FILED stamp */
-    render_text(228, 3, "CASE FILED", 12);
-
-    /* Verdict strip: outcome and evidentiary verdict, each boxed and colour
-     * coded so the result reads at a glance. */
+    u8 i, row = 0, usable = 0, compromised = 0;
+    menu_header("AFTER-ACTION REPORT", "DEBRIEF");
     render_frame(2, 16, SCREEN_W - 4, 30, 1, 3, 0);
-    render_text(8, 22, "OUTCOME", 5);
+    render_text(8, 22, "FIELD OP", 5);
     render_frame(76, 20, 78, 11, 0, rescol, 0);
     render_text(80, 22, mission_result_name(result), rescol);
-    render_text(168, 22, "VERDICT", 5);
+    render_text(168, 22, "COURT", 5);
     render_frame(232, 20, 78, 11, 0, vcol, 0);
     render_text(236, 22, verdict_name(verdict), vcol);
     render_text(8, 34, g_game.hdr.title, 14);
@@ -1551,7 +2261,7 @@ void render_debrief(void)
         u8 scol;
         int show_val = FALSE;
         switch (e->collected) {
-            case COLL_HIDDEN:  status = "NOT OBTAINED"; scol = 2;  break;
+            case COLL_HIDDEN:  status = "NOT OBTAINED"; scol = 5;  break;
             case COLL_SPOILED: status = "DESTROYED";    scol = 12; break;
             default:
                 if (e->tags & ETAG_FALSE) { status = "FABRICATED"; scol = 12; }
@@ -1559,7 +2269,9 @@ void render_debrief(void)
                 else                      { status = "TAINTED"; scol = 10; }
                 break;
         }
-        if (row & 1) render_dither(6, y - 1, SCREEN_W - 12, 12, 1, 2);
+        if (show_val) ++usable;
+        else if (e->collected != COLL_HIDDEN) ++compromised;
+        if (row & 1) render_rect(6, y - 1, SCREEN_W - 12, 12, 2);
         render_text(10, y, evidence_type_name(e->type), 14);
         if (e->tags & ETAG_KEY) render_text(96, y, "*KEY", 10);
         /* Status as a rubber-stamped tag: the meaningful outcomes get a boxed
@@ -1576,126 +2288,159 @@ void render_debrief(void)
         }
         if (show_val) {
             u16 v = (u16)(((u16)e->legal_value * e->reliability) / 255);
-            int bw = (int)(v > 60 ? 60 : v);           /* a weight gauge bar */
+            int bw = (int)((v * 60 + 127) / 255);           /* a weight gauge bar */
             fmt_uint(buf, v);
             render_text(246, y, buf, 8);
             render_rect(246, y + 8, bw, 2, 8);
             render_rect(246 + bw, y + 8, 60 - bw, 2, 2);
         } else {
-            render_text(248, y, "-", 2);
+            render_text(248, y, "-", 5);
         }
         row++;
     }
 
-    /* Footer console: heat, collateral, the way back (code), and the prompt. */
-    render_frame(2, 224, SCREEN_W - 4, SCREEN_H - 226, 1, 3, 0);
-    render_text(8, 228, "LEGAL HEAT", 5);
-    fmt_uint(buf, g_game.legal_heat);
-    render_text(104, 228, buf, (u8)(g_game.legal_heat >= 100 ? 12 : 7));
-    if (combat_shots_fired() > 0) {
-        render_text(148, 228, "GUNFIRE - CASE TAINTED", 12);
-    } else {
-        render_text(160, 228, "CIV HARM", 5);
-        fmt_uint(buf, g_game.civ_harm);
-        render_text(240, 228, buf, (u8)(g_game.civ_harm > 0 ? 12 : 7));
+    /* A LEGEND for the stamps.  TAINTED and FABRICATED decide whether a night
+     * was worth anything, and the board printed them with nothing anywhere in
+     * the game explaining either - the Bench deliberately never tells you
+     * which word you got wrong, so without this the player cannot connect the
+     * verdict to anything they did. */
+    if (row <= 7) {
+        int left = 12;
+        u8 totals[3];
+        static const char *labels[3] = { "SECURED", "DAMAGED", "MISSING" };
+        static const u8 inks[3] = { 8, 12, 5 };
+        totals[0] = usable; totals[1] = compromised;
+        totals[2] = (u8)(row - usable - compromised);
+        render_rect(8, 161, 304, 42, 2);
+        render_text(16, 167, "CHAIN OF CUSTODY", 15);
+        render_rect(152, 170, 152, 1, 4);
+        for (i = 0; i < 3; i++) {
+            int w = row ? (296 * totals[i]) / row : 0;
+            int x = 16 + i * 99;
+            fmt_uint(buf, totals[i]);
+            render_text(x, 181, labels[i], inks[i]);
+            render_text(x+66, 181, buf, 15);
+            if (w > 1) {
+                render_rect(left, 194, w-1, 4, inks[i]);
+                render_rect(left, 194, w-1, 1, 15);
+            }
+            left += w;
+        }
     }
-    render_text(8, 242, "FIRE TO CONTINUE", 7);
-    {   /* write the case code down - it is the way back without a save disk */
+    render_rect(6, 212, SCREEN_W - 12, 19, 1);
+    render_text(10, 213, "SECURED", 8);          /*  7 glyphs -> x=66  */
+    render_text(66, 213, "=CHAIN OK", 5);        /*  9 glyphs -> x=138 */
+    render_text(146, 213, "TAINTED", 10);        /*  7 glyphs -> x=202 */
+    render_text(202, 213, "=CHAIN BROKE", 5);    /* 12 glyphs -> x=298 */
+    render_text(10, 222, "FABRICATED", 12);      /* 10 glyphs -> x=90  */
+    render_text(90, 222, "=WRONG WORD CERTIFIED", 5);  /* -> x=258 */
+
+    /* Footer console: heat, collateral, the way back (code), and the prompt. */
+    render_frame(2, 232, SCREEN_W - 4, SCREEN_H - 234, 1, 3, 0);
+    render_text(8, 236, "LEGAL HEAT", 5);
+    fmt_uint(buf, g_game.legal_heat);
+    render_text(104, 236, buf, (u8)(g_game.legal_heat >= 100 ? 12 : 7));
+    if (combat_shots_fired() > 0) {
+        render_text(148, 236, "GUNFIRE TAINTED CASE", 12);
+    } else {
+        render_text(160, 236, "CIV HARM", 5);
+        fmt_uint(buf, g_game.civ_harm);
+        render_text(240, 236, buf, (u8)(g_game.civ_harm > 0 ? 12 : 7));
+    }
+    render_text(8, 246, "FIRE NEXT", 8);
+    if (difficulty_case_codes()) {
         char code[CODE_CHARS + 1];
         campaign_code_make(code);
-        render_text(142, 242, "CODE", 9);
-        render_text(176, 242, code, 14);
+        render_text(130, 246, "CODE", 10);
+        render_text(166, 246, code, 15);
+    } else render_text(130, 246, "IRONMAN - NO CODE", 12);
+}
+
+static const char *k_case_titles[CAMPAIGN_COUNT] = {
+    "WAREHOUSE ON CERMAK", "THE SOCIAL CLUB", "MUNICIPAL RECORDS",
+    "THE UNION MAN", "THE KEDZIE EXCHANGE", "CARINI'S BASEMENT",
+    "THE PACKINGHOUSE", "THE FUNDRAISER", "LOWER WACKER",
+    "THE QUIET ROOMS"
+};
+
+/* Paint one dossier row of the case files list - the exact pixels the full
+ * page paints for it, over the panel's flat interior, so the selection fast
+ * path (render_campaign_select) and the full repaint can never drift.  The
+ * interior clear keeps clear of the bevel borders at x=2 and x=317. */
+static void campaign_row(u8 i)
+{
+    char num[4];
+    int y = 20 + (int)i * 16;
+    u8 locked = (u8)(i >= g_campaign.unlocked);
+    u8 sel = (u8)(i == g_campaign.selected);
+    u8 rc = g_campaign.results[i];
+    u8 ink = (u8)(locked ? 5 : !rc ? 10 : rc == RESULT_SUCCESS ? 8 :
+                  rc == RESULT_PARTIAL ? 10 : 12);
+    num[0] = (char)('0' + (i + 1) / 10);
+    num[1] = (char)('0' + (i + 1) % 10); num[2] = 0;
+    render_rect(4, y - 1, 312, 14, (u8)(sel ? 3 : (i & 1) ? 2 : 1));
+    if (sel) {
+        render_rect(4, y - 1, 4, 14, 10);
+        render_rect(8, y - 1, 308, 1, 5);
     }
+    render_text(13, y + 3, num, locked ? 4 : 10);
+    render_text(40, y + 3, k_case_titles[i], locked ? 5 : 15);
+    if (locked) {
+        render_rect(228, y + 2, 6, 5, 4);
+        render_rect(229, y + 3, 4, 3, 1);
+        render_rect(227, y + 6, 8, 5, 4);
+        render_rect(230, y + 7, 2, 3, 1);
+    } else {
+        render_rect(228, y + 4, 6, 5, ink);
+        render_rect(229, y + 4, 4, 1, 15);
+    }
+    render_text(244, y + 3, locked ? "LOCKED" : rc ?
+                mission_result_name(rc) : "OPEN", ink);
+}
+
+void render_campaign_select(u16 rowmask)
+{
+    u8 i;
+    render_aim_front(1);        /* paint the VISIBLE buffer: no page flip,  */
+    for (i = 0; i < CAMPAIGN_COUNT; ++i)     /* no restore, no full repaint */
+        if (rowmask & (1u << i)) campaign_row(i);
+    render_aim_front(0);
 }
 
 void render_campaign(void)
 {
-    static const char *titles[CAMPAIGN_COUNT] = {
-        "WAREHOUSE ON CERMAK", "THE SOCIAL CLUB", "MUNICIPAL RECORDS",
-        "THE UNION MAN", "THE KEDZIE EXCHANGE", "CARINI'S BASEMENT",
-        "THE PACKINGHOUSE", "THE FUNDRAISER", "LOWER WACKER",
-        "THE QUIET ROOMS"
-    };
-    char num[4];
+    char num[6];
     u8 i;
-    /* A dark case-room wall rather than a flat fill, and a framed header
-     * plate with a bottom rule - the "field office terminal" look. */
-    render_clear(0);
-    render_dither(0, 0, SCREEN_W, SCREEN_H, 1, 0);
-    render_rect(0, 0, SCREEN_W, 13, 9);
-    render_rect(0, 12, SCREEN_W, 1, 10);
-    render_rect(0, 13, SCREEN_W, 1, 0);
-    render_text(6, 3, "BLACK WIRE", 0);
-    render_text(120, 3, "CASE FILES", 1);
-    render_dither(230, 3, 84, 7, 9, 10);       /* stamped-metal flash on the plate */
-    render_text(232, 3, "UNIT 7", 0);
-
-    /* The dossier list, in a bevelled panel. */
-    render_frame(2, 16, SCREEN_W - 4, 164, 1, 3, 0);
-    for (i = 0; i < CAMPAIGN_COUNT; ++i) {
-        int y = 20 + i * 16;
-        u8 locked = (u8)(i >= g_campaign.unlocked);
-        u8 sel = (u8)(i == g_campaign.selected);
-        u8 numcol = (u8)(locked ? 2 : 10);
-        if ((i & 1) && !sel) render_dither(4, y - 1, SCREEN_W - 8, 14, 1, 2);
-        if (sel) {
-            render_rect(4, y - 1, SCREEN_W - 8, 14, 3);   /* selection bar   */
-            render_rect(4, y - 1, 2, 14, 15);             /* bright cursor   */
-            render_rect(4, y - 1, SCREEN_W - 8, 1, 14);
-            numcol = 15;
-        }
-        num[0] = (char)('0' + (i + 1) / 10);
-        num[1] = (char)('0' + (i + 1) % 10);
-        num[2] = 0;
-        render_text(10, y + 2, num, numcol);
-        render_text(32, y + 2, titles[i], (u8)(locked ? 2 : sel ? 15 : 14));
-        if (locked) {
-            render_text(250, y + 2, "LOCKED", 2);
-        } else if (g_campaign.results[i] == 0) {
-            render_text(250, y + 2, "- - -", 7);
-        } else {
-            /* A stamped verdict tag, colour-matched to the debrief's stamps so
-             * the case file and the after-action report speak one language. */
-            u8 rc = g_campaign.results[i];
-            u8 rc_col = (u8)(rc == RESULT_SUCCESS ? 8 : rc == RESULT_PARTIAL ? 10 : 12);
-            const char *nm = mission_result_name(rc);
-            int n = 0; const char *p = nm;
-            while (*p++) n++;
-            render_frame(247, y + 1, n * 8 + 6, 11, 0, rc_col, rc_col);
-            render_text(250, y + 2, nm, rc_col);
-        }
-    }
-
-    /* Footer: the carried agent + controls, in its own console panel. */
-    render_frame(2, 184, SCREEN_W - 4, SCREEN_H - 186, 1, 3, 0);
-    render_text(8, 188, sparrow_callsign(), 10);
-    render_rect(8, 197, SCREEN_W - 16, 1, 3);
-    render_text(8, 202, "NERVE", 7);
-    fmt_uint(num, g_campaign.rookie.nerve);   render_text(56, 202, num, 5);
-    render_text(96, 202, "STEALTH", 7);
-    fmt_uint(num, g_campaign.rookie.stealth); render_text(160, 202, num, 5);
-    render_text(200, 202, "TRUST", 7);
-    fmt_uint(num, g_campaign.rookie.trust);   render_text(248, 202, num, 8);
-    render_text(284, 202, "XP", 7);
-    fmt_uint(num, g_campaign.rookie.xp);      render_text(304, 202, num, 15);
-    /* The difficulty mode (left/right cycles it) - INTERNAL AFFAIRS in red. */
-    render_text(8, 216, "MODE", 7);
-    render_frame(48, 214, 130, 11, 0, 3, 0);
-    render_text(52, 216, difficulty_name(difficulty_mode()),
-                (u8)(difficulty_mode() == DIFF_INTERNAL ? 12 :
-                     difficulty_mode() == DIFF_PATROL ? 8 : 10));
-    render_text(186, 216, "< >", 5);
+    menu_header("BLACK WIRE", "CASE FILES  /  07");
+    for (i = 0; i < CAMPAIGN_COUNT; ++i) campaign_row(i);
+    render_rect(4, 182, 312, 1, 4);
+    render_text(10, 187, sparrow_callsign(), 10);
+    render_text(94, 187, "XP", 5);
+    fmt_uint(num, g_campaign.rookie.xp);
+    render_text(116, 187, num, 15);
+    render_text(165, 187, "<", 10);
+    render_text(175, 187, difficulty_name(difficulty_mode()), 15);
+    render_text(304, 187, ">", 10);
+    render_text(10, 200, "NERVE", 5);
+    fmt_uint(num, g_campaign.rookie.nerve);   render_text(66, 200, num, 15);
+    render_text(110, 200, "STEALTH", 5);
+    fmt_uint(num, g_campaign.rookie.stealth); render_text(174, 200, num, 15);
+    render_text(218, 200, "TRUST", 5);
+    fmt_uint(num, g_campaign.rookie.trust);   render_text(274, 200, num, 15);
+    meter_strip(10, 210, 84, g_campaign.rookie.nerve, 7);
+    meter_strip(110, 210, 88, g_campaign.rookie.stealth, 7);
+    meter_strip(218, 210, 88, g_campaign.rookie.trust, 7);
+    render_rect(4, 220, 312, 14, 2);
     if (difficulty_case_codes()) {
         char code[CODE_CHARS + 1];
         campaign_code_make(code);
-        render_text(6, 245, "CODE", 9);
-        render_text(40, 245, code, 14);              /* 17 glyphs -> x=176 */
-        render_text(188, 245, "F1 PARAMS", 7);
-    } else {
-        /* IA issues no code: the disk remembers, or nothing does. */
-        render_text(6, 245, "IRONMAN - NO CASE CODE", 12);
-        render_text(188, 245, "F1 PARAMS", 7);
-    }
+        render_text(10, 224, "CODE", 5);
+        render_text(50, 224, code, 14);
+    } else render_text(10, 224, "IRONMAN - NO CASE CODE", 12);
+    render_text(216, 224, "F1 SETTINGS", 8);
+    render_text(10, 242, "FIRE OPEN", 10);
+    render_text(108, 242, "TAB BOARD", 8);
+    render_text(222, 242, "ESC RETURN", 5);
 }
 
 /* render_skill - OPERATION PARAMETERS (doc 08 s4): the four clearance levels
@@ -1718,15 +2463,10 @@ void render_skill(void)
         difficulty_retry_budget() >= 255 ? "UNLIMITED" :
         difficulty_retry_budget() > 0    ? "2, THEN CANON" :
                                            "NONE - CANON AT ONCE";
-    render_clear(1);
-    render_rect(0, 0, SCREEN_W, 12, 9);
-    render_rect(0, 12, SCREEN_W, 1, 10);            /* lit plate edge */
-    render_rect(0, 13, SCREEN_W, 1, 0);
-    render_text(6, 2, "OPERATION PARAMETERS", 0);
-
-    /* The four clearance levels as a row of tabs; the current one carries a
-     * rubber-stamped box in its mode colour (green patrol, amber field ops,
-     * red internal affairs) - the same stamp language as the case file. */
+    menu_header("CLEARANCE", "OPERATION PARAMETERS");
+    render_rect(6, 38, 308, 26, 2);
+    for (i = 0; i < 3; ++i)
+        render_rect(6, 71 + 32*i, 308, 15, 2);
     for (i = 0; i < DIFF_COUNT; ++i) {
         int tx = 8 + i * 78;
         u8 on = (u8)(i == m);
@@ -1734,7 +2474,7 @@ void render_skill(void)
         static const char *tab[DIFF_COUNT] =
             { "PATROL", "DETECTIVE", "TASK FRC", "INT.AFF." };
         if (on) render_frame(tx - 3, 17, 78, 13, 0, tc, tc);
-        render_text(tx, 20, tab[i], (u8)(on ? tc : 7));
+        render_text(tx, 20, tab[i], (u8)(on ? tc : 5));
     }
     render_rect(6, 34, 308, 1, 3);
 
@@ -1759,6 +2499,8 @@ void render_skill(void)
     render_text(150, y, num, (u8)(difficulty_vision_pct() > 100 ? 12 : 8));
     render_text(150 + 32, y, "%", (u8)(difficulty_vision_pct() > 100 ? 12 : 8));
     y += 16;
+    meter_strip(208, 77, 96, (u8)difficulty_tape_pct(), 7);
+    meter_strip(208, 93, 96, (u8)difficulty_vision_pct(), ia ? 12 : 9);
     render_text(14, y, "SPARROW", 7);
     render_text(150, y, fate, (u8)(ia ? 12 : difficulty_lethal(0) ? 10 : 8));
     y += 16;
@@ -1776,13 +2518,13 @@ void render_skill(void)
     /* The one that has to be said out loud. */
     render_rect(6, 182, 308, 1, 3);
     if (ia)
-        render_text(12, 190, "A DEAD AGENT IS GONE. WREN TAKES OVER.", 12);
+        render_text(12, 190, "IF SPARROW DIES, WREN TAKES OVER.", 12);
     else
-        render_text(12, 190, "FAILURE IS CANON, NOT GAME OVER (DET+).", 7);
+        render_text(12, 190, "LOSSES COUNT FROM DETECTIVE UP.", 8);
 
     render_rect(6, 224, 308, 1, 3);
     render_text(8, 232, "THE NEXT OP RUNS AT THIS CLEARANCE.", 5);
-    render_text(8, 244, "L/R  SELECT LEVEL      FIRE / ESC  BACK", 7);
+    render_text(8, 244, "L/R SELECT LEVEL     FIRE / ESC BACK", 7);
 }
 
 /* The indictment: eight counts down the left, the selected count's three
@@ -1793,91 +2535,48 @@ void render_caseboard(u8 sel)
 {
     char num[4];
     u8 i;
-    render_clear(1);
-    render_rect(0, 0, SCREEN_W, 12, 9);
-    render_text(6, 2, "THE PEOPLE VS. THE CICERO NETWORK", 0);
-
-    /* Left column: the eight charges with their standing.  A charge in
-     * contradiction wears an amber-pulsing star - the defense sees it too. */
+    menu_header("THE PEOPLE VS. CICERO", "INDICTMENT");
     for (i = 0; i < NUM_COUNTS; ++i) {
-        int y = 20 + i * 13;
+        int y = 21 + i * 14;
         u8 st = count_status(i);
-        u8 on = (u8)(i == sel);
-        u8 tcol;
-        if (on) render_rect(2, y - 1, 150, 11, 3);
-        num[0] = (char)('0' + i + 1); num[1] = 0;
-        render_text(6, y, num, (u8)(on ? 15 : 7));
-        tcol = (u8)(st == VERDICT_AIRTIGHT || st == VERDICT_SOLID ? 8 :
-                    st == VERDICT_WEAK ? 10 : 2);
-        render_text(16, y, count_title(i), tcol);
-        if (count_contradiction(i)) {
-            render_text(140, y, "*",
-                        (u8)(((g_game.mission_clock >> 3) & 1u) ? 10 : 12));
+        u8 ink = (u8)(st >= VERDICT_SOLID ? 8 : st == VERDICT_WEAK ? 10 : 5);
+        if (i == sel) {
+            render_rect(4, y - 2, 312, 12, 3);
+            render_rect(4, y - 2, 3, 12, 10);
         }
+        num[0] = (char)('1' + i); num[1] = 0;
+        render_text(12, y, num, i == sel ? 10 : 4);
+        render_text(32, y, count_title(i), i == sel ? 15 : ink);
+        if (count_contradiction(i)) render_text(198, y, "!", 12);
+        render_text(218, y, verdict_name(st), ink);
     }
-
-    /* Divider + the selected count's detail. */
-    render_rect(156, 16, 1, 196, 3);
-    {
-        u8 st = count_status(sel);
-        int contra = count_contradiction(sel);
-        u8 role;
-        render_text(164, 20, "COUNT", 5);
-        num[0] = (char)('0' + sel + 1); num[1] = 0;
-        render_text(206, 20, num, 15);
-        render_text(164, 32, count_title(sel), 14);
-        render_text(164, 46, "STANDING", 5);
-        render_text(232, 46, verdict_name(st),
-                    (u8)(st == VERDICT_AIRTIGHT || st == VERDICT_SOLID ? 8 :
-                         st == VERDICT_WEAK ? 10 : 12));
-        render_rect(164, 58, 148, 1, 3);
-        for (role = 0; role < COUNT_ROLES; ++role) {
-            int y = 66 + role * 18;
-            const char *note = count_elem_note(sel, role);
-            u8 ncol;
-            render_text(164, y, count_role_name(role), 7);
-            /* colour the annotation: fabricated red, empty grey, else amber */
-            ncol = (u8)(note[1] == 'F' ? 12 :          /* (FABRICATED) */
-                        note[0] == '-' ? 2 : 10);
-            render_text(216, y, note, ncol);
-            /* a little thread stub if the slot is filled */
-            if (note[0] != '-') {
-                render_rect(164, y + 9, 140, 1, (u8)(ncol == 12 ? 12 : 6));
-            }
-        }
-        /* Carini's margin note when the charge is in contradiction. */
-        if (contra) {
-            render_text(164, 122, "* CONTRADICTS",
-                        (u8)(((g_game.mission_clock >> 3) & 1u) ? 10 : 12));
-            render_text(164, 134, "CARINI: THE DEFENSE", 7);
-            render_text(164, 144, "WILL SEE THIS.", 7);
-            render_text(164, 156, "WITHDRAW IT OR LOSE", 7);
-            render_text(164, 166, "THE WHOLE COUNT.", 7);
-        }
+    render_rect(6, 135, 308, 1, 4);
+    for (i = 0; i < COUNT_ROLES; ++i) {
+        int y = 142 + i * 14;
+        const char *note = count_elem_note(sel, i);
+        render_text(12, y, count_role_name(i), 8);
+        render_text(98, y, note, note[0] == '-' ? 5 : note[1] == 'F' ? 12 : 10);
     }
-
-    /* The clerk's line: the score that isn't a number. */
-    render_rect(6, 224, 308, 1, 3);
-    render_text(8, 230, counts_clerk_line(), 15);
+    render_rect(6, 184, 308, 34, 2);
     if (count_contradiction(sel)) {
-        render_text(8, 244, "FIRE WITHDRAW  TAB WIRE ROOM  ESC BACK", 10);
+        render_rect(6, 184, 3, 34, 12);
+        render_text(16, 191, "CARINI  /  CONTRADICTION ON FILE", 12);
+        render_text(16, 204, "WITHDRAW IT OR LOSE THE WHOLE COUNT.", 15);
     } else {
-        render_text(8, 244, "UP/DN COUNT  TAB WIRE ROOM   ESC BACK", 7);
+        render_text(16, 191, "CHAIN OF EVIDENCE", 10);
+        render_text(16, 204, "CHECK WHO, ACT AND CORROBORATION.", 5);
     }
+    render_text(8, 226, counts_clerk_line(), 15);
+    render_text(8, 242, count_contradiction(sel) ?
+                "FIRE WITHDRAW  TAB WIRE ROOM  ESC BACK" :
+                "UP/DN COUNT  TAB WIRE ROOM   ESC BACK", 10);
 }
 
-/* render_wireroom - the Board's other face (doc 05 / doc 07 s6): the wire-room
- * days between ops, where the wires you left alive kept talking.  Intercepts,
- * Beacon clippings and fourth-floor memos, newest on top; UP/DOWN scroll, TAB
- * flips back to the indictment.  The drawer fills as the campaign runs. */
 void render_wireroom(u8 scroll)
 {
     u8 n = mail_count();
     int y, i, shown = 0;
-    render_clear(1);
-    render_rect(0, 0, SCREEN_W, 12, 9);
-    render_text(6, 2, "THE WIRE ROOM  --  INTERCEPTS", 0);
-
+    menu_header("THE WIRE ROOM", "INTERCEPTS");
     if (n == 0) {
         render_text(12, 120, "THE DRAWER IS EMPTY.  RUN AN OP AND", 7);
         render_text(12, 132, "THE WIRES WILL START TALKING.", 7);
@@ -1892,10 +2591,11 @@ void render_wireroom(u8 scroll)
             int k;
             render_rect(6, y, 308, 62, 0);              /* slip panel */
             render_rect(6, y, 308, 10, 3);              /* header band */
-            render_text(10, y + 1, mail_kind_label(m->kind), kc);
+            render_rect(6, y, 3, 62, kc);
+            render_text(14, y + 1, mail_kind_label(m->kind), kc);
             render_text(120, y + 1, m->from, 15);
             for (k = 0; k < MAIL_LINES && m->line[k]; ++k)
-                render_text(14, y + 16 + k * 12, m->line[k], 14);
+                render_text(16, y + 16 + k * 12, m->line[k], 15);
             y += 70;
         }
     }
@@ -1930,13 +2630,9 @@ void render_dossier(void)
     char num[6];
     u8 ops = 0, i;
     for (i = 0; i < CAMPAIGN_COUNT; ++i) if (g_campaign.results[i]) ops++;
-
-    render_clear(1);
-    render_rect(0, 0, SCREEN_W, 12, 9);
-    render_text(6, 2, "CASE DOSSIER", 0);
-    render_text(180, 2, "THE CICERO CASE", 0);
-
-    /* Where the case stands. */
+    menu_header("CASE DOSSIER", "THE CICERO CASE");
+    render_rect(6, 34, 308, 14, 2);
+    render_rect(6, 104, 308, 14, 2);
     render_text(14, 20, "STANDING", 5);
     render_text(96, 20, verdict_name(fv),
                 (u8)(fv >= VERDICT_SOLID ? 8 : fv == VERDICT_WEAK ? 10 : 12));
@@ -1954,10 +2650,10 @@ void render_dossier(void)
     render_text(14, 38, "CASE MEMORY", 10);
     render_text(20, 52, "THE 1968 REEL", 7);
     render_text(170, 52, (cf & CF_REEL_SECURED) ? "SECURED" : "NOT SECURED",
-                (u8)((cf & CF_REEL_SECURED) ? 8 : 2));
+                (u8)((cf & CF_REEL_SECURED) ? 8 : 5));
     render_text(20, 64, "PRESS - ADLER", 7);
     render_text(170, 64, (cf & CF_PRESS_CONTACT) ? "ESTABLISHED" : "NONE",
-                (u8)((cf & CF_PRESS_CONTACT) ? 8 : 2));
+                (u8)((cf & CF_PRESS_CONTACT) ? 8 : 5));
     render_text(20, 76, "WIRE TRACE", 7);
     render_text(170, 76, (cf & CF_TRACE_LEFT) ? "FLAGGED - IA" : "CLEAN",
                 (u8)((cf & CF_TRACE_LEFT) ? 12 : 8));
@@ -1980,7 +2676,11 @@ void render_dossier(void)
     render_rect(6, 160, 308, 1, 3);
 
     /* The agent carrying it. */
-    render_text(14, 168, sparrow_callsign(), 9);
+    render_text(14, 168, sparrow_callsign(), 10);
+    render_text(14, 188, "NERVE", 5);
+    render_text(14, 202, "STEALTH", 5);
+    meter_strip(100, 190, 196, g_campaign.rookie.nerve, 7);
+    meter_strip(100, 204, 196, g_campaign.rookie.stealth, 7);
     render_text(120, 168, "TRUST", 7);
     fmt_uint(num, g_campaign.rookie.trust);
     render_text(168, 168, num, (u8)(g_campaign.rookie.trust >= 150 ? 8 : 10));
@@ -1988,7 +2688,7 @@ void render_dossier(void)
     fmt_uint(num, g_campaign.rookie.xp);   render_text(238, 168, num, 15);
 
     render_rect(6, 224, 308, 1, 3);
-    render_text(8, 232, "THE CASE MOVES AS YOU DO.", 5);
+    render_text(8, 232, "CASE STATUS AFTER THE LAST OPERATION", 5);
     render_text(8, 244, "TAB  NEXT FACE          ESC  BACK", 7);
 }
 
@@ -2001,12 +2701,8 @@ void render_final_choice(u8 sel)
 {
     u8 i;
     u8 blink = (u8)((g_game.mission_clock >> 3) & 1u);
-    render_clear(0);
-    render_rect(0, 0, SCREEN_W, 12, 9);
-    render_text(6, 2, "THE CICERO CASE  -  LAST CALL", 0);
-
-    /* The set-up: everything is closed but one object - the reel, if you have
-     * it.  The premise line forks on whether it was ever secured (doc 05). */
+    menu_header("THE CICERO CASE", "LAST CALL");
+    render_rect(6, 90, 308, 76, 2);
     render_text(12, 22, "THE MEET IS ON TAPE. THE COUNTS ARE", 7);
     render_text(12, 32, "CLOSED. ONE THING IS NOT:", 7);
     if (g_campaign.cflags & CF_REEL_SECURED)
@@ -2024,26 +2720,26 @@ void render_final_choice(u8 sel)
         int y = 96 + i * 22;
         u8 on = (u8)(i == sel);
         u8 open = (u8)endings_road_open(i);
-        u8 lab = (u8)(!open ? 2 : on ? 15 : 7);
+        u8 lab = (u8)(!open ? 5 : on ? 15 : 8);
         if (on) render_rect(8, y - 2, 304, 20, 3);
         render_text(14, y, !open ? "X" : on ? ">" : " ", (u8)(!open ? 12 : 15));
         render_text(26, y, endings_menu_label(i), lab);
         if (!open)
             render_text(26, y + 10, endings_road_lock(i), 12);   /* red reason */
         else
-            render_text(26, y + 10, endings_menu_hint(i), (u8)(on ? 10 : 2));
+            render_text(26, y + 10, endings_menu_hint(i), (u8)(on ? 10 : 5));
     }
 
     render_rect(12, 172, 296, 1, 3);
     render_text(12, 182, "THIS ROAD ENDS:", 5);
     render_text(140, 182, endings_title_of(sel), 15);
-    render_text(12, 196, "TRUST DECIDES HOW SPARROW REMEMBERS IT.",
+    render_text(12, 196, "SPARROW WILL REMEMBER YOUR CHOICE.",
                 (u8)(endings_high_trust() ? 8 : 10));
 
     render_rect(6, 224, 308, 1, 3);
     render_text(8, 230, "SOMEONE IS ALWAYS LISTENING.", 15);
     render_text(8, 244, "UP/DOWN  CHOOSE ROAD    FIRE  COMMIT",
-                (u8)(blink ? 7 : 6));
+                (u8)(blink ? 8 : 10));
 }
 
 /* Recessed monitor bezel drawn into a plane set: a bevelled plastic surround -
@@ -2058,7 +2754,9 @@ static void draw_bezel(u8 *const *pl, int x, int y, int w, int h)
     pl_rect(pl, x, y + h - 1, w, 1, 0);         /* shadowed bottom edge       */
     pl_rect(pl, x + w - 1, y, 1, h, 0);         /* shadowed right edge        */
     pl_rect(pl, x + 1, y + 1, w - 2, h - 2, 1); /* the recess                 */
-    pl_rect(pl, x + 1, y + 1, w - 2, 1, 0);     /* inner shadow (recess lip)  */
+    pl_rect(pl, x + 1, y + 1, w - 2, 8, 2);
+    pl_rect(pl, x + 1, y + 1, 2, 8, 4);
+    pl_rect(pl, x + 1, y + 9, w - 2, 1, 0);     /* inner shadow (recess lip)  */
     pl_rect(pl, x + 2, y + 9, w - 4, h - 11, 0);/* the black feed area         */
     pl_rect(pl, x + 2, y + 9, w - 4, 1, 3);     /* CRT glass top reflection    */
 }
@@ -2080,13 +2778,62 @@ static void draw_chrome(u8 *const *pl)
     pl_rect(pl, VIEW_X - 1, VIEW_Y - 1, 1, VIEW_H + 2, 4);
     pl_rect(pl, VIEW_X, VIEW_Y + VIEW_H, VIEW_W + 1, 1, 0);
     pl_rect(pl, VIEW_X + VIEW_W, VIEW_Y - 1, 1, VIEW_H + 1, 0);
-    pl_text(pl, 196, 169, "ORDERS", 7);
+    pl_rect(pl, 193, 169, 2, 8, 7);
+    pl_rect(pl, 252, 169, 1, 8, 4);
+    pl_rect(pl, 256, 178, 1, 76, 2);
+    pl_rect(pl, 1, ZM4_Y + 43, 190, 9, 2);
+    pl_rect(pl, 1, ZM4_Y + 43, 2, 9, 7);
+    pl_text(pl, 196, 169, "ORDERS", 10);
+    /* THE HEADINGS LIVE IN THE CHROME NOW.  Everything below is fixed for the
+     * whole mission, and it was being re-laid by the CPU on EVERY tick - a
+     * measured 11.5-12.7 K plane byte read-modify-writes per tick went on
+     * text, much of it these.  The per-frame restore blit already carries the
+     * background into the back buffer for free, so a label baked here costs
+     * nothing again, ever.  (The values beside them still draw per frame -
+     * only the words that never change moved.) */
+    pl_text(pl, ZM2_X + 4, ZM2_Y + 1, "CAM 2", 10);
+    pl_text(pl, 252, ZM2_Y + 1, "MONITOR", 5);
+    pl_text(pl, ZWIRE_X + 4, ZWIRE_Y + 1, "WIRE", 10);
+    pl_text(pl, ZM4_X + 4, ZM4_Y + 1, "OBJECTIVES", 10);
+    pl_text(pl, ZM4_X + 4, ZM4_Y + 44, "RADIO LOG", 10);
+    pl_text(pl, 108, ZM4_Y + 1, "F1  HOLD", 5);
+    pl_text(pl, ZM3_X + 44, ZM3_Y + 13, "NRV", 7);   /* mx in render_panel_ */
+    pl_text(pl, ZM3_X + 44, ZM3_Y + 22, "TRS", 7);   /* vitals               */
+    pl_text(pl, ZM3_X + 44, ZM3_Y + 31, "INS", 7);
+
+    /* The status strip and the CAM feed's surface are fixed for the whole
+     * mission and belong here too.  The strip was being re-filled and its five
+     * icons re-composited every tick: the icons alone are ~102,000 cycles a
+     * tick (five 8x8 chunky composites at ~443 cycles a drawn pixel) for
+     * glyphs that are the same five glyphs in the same five places from the
+     * first frame of the game to the last.  The alarm pulse still works: it
+     * recolours palette index 2 through a copper band, and the strip is drawn
+     * in index 2, so the band repaints it with no CPU cost at all. */
+    pl_rect(pl, ZSB_X, ZSB_Y, ZSB_W, ZSB_H, 2);
+    pl_rect(pl, ZSB_X + 57, 1, 1, 6, 4);
+    pl_rect(pl, ZSB_X + 153, 1, 1, 6, 4);
+    pl_rect(pl, ZSB_X + 271, 1, 1, 6, 4);
+    pl_icon_at(pl, 2,   0, ICON_CLOCK);
+    pl_icon_at(pl, 66,  0, ICON_REEL);
+    pl_icon_at(pl, 160, 0, ICON_FLAME);
+    pl_icon_at(pl, 216, 0, ICON_EYE);
+    pl_icon_at(pl, 280, 0, ICON_FOLDER);
+    {   /* the CAM monitor's dim phosphor and its static scanline comb */
+        int fx = ZM2_X + 2, fy = ZM2_Y + 10, fw = ZM2_W - 4, fh = ZM2_H - 12;
+        int row;
+        pl_rect(pl, fx, fy, fw, fh, 1);
+        for (row = 1; row < fh; row += 2)
+            pl_rect(pl, fx, fy + row, fw, 1, 0);
+    }
 }
+
 
 /* render_load_chrome / render_static_screen are portable (planar). */
 void render_load_chrome(void)
 {
     blit_sync();       /* a kicked restore may still be READING these planes */
+    s_pbake[PBAKE_VITALS] = s_pbake[PBAKE_CAM] = 0xFF;  /* chrome wipes them */
+    tbake_invalidate();                                 /* ...and these too  */
     draw_chrome(s_bg_planes);
     s_restored = 0;    /* any pre-chrome restore is stale: force a fresh one */
     s_world_gen++;     /* the chrome just wiped the cached map tiles out of
@@ -2105,10 +2852,10 @@ void render_load_chrome(void)
 /* Noir night palette ($0RGB): blue sky gradient, teal haze, building greys,
  * reds, sodium/amber window lights, a green wire glow, cold whites. */
 static const u16 s_pal32[32] = {
-    0x000, 0x001, 0x012, 0x023, 0x134, 0x245, 0x357, 0x468,
-    0x022, 0x044, 0x066, 0x354, 0x223, 0x334, 0x445, 0x556,
-    0x667, 0x778, 0x900, 0xb20, 0xd40, 0x630, 0xa60, 0xda2,
-    0xfd8, 0x352, 0x8b6, 0x120, 0x678, 0x9ab, 0xcde, 0xfff
+    0x000, 0x112, 0x124, 0x347, 0x134, 0x245, 0x357, 0x468,
+    0x022, 0x044, 0xfd6, 0x354, 0x235, 0x346, 0x578, 0xabc,
+    0x89b, 0x9bd, 0x823, 0xf34, 0xfdb, 0x943, 0xfb4, 0xfd6,
+    0xfdb, 0x352, 0x6ec, 0x264, 0x678, 0x9bd, 0xcde, 0xfff
 };
 
 static u8 *s_splanes[SPLANES];          /* 5-plane static buffer, bound per tgt */
@@ -2156,13 +2903,13 @@ static u8  s_img_active;                  /* 1 while an image screen is shown   
  * the display buffer at compose), so it may live in slow RAM. */
 void render_set_static_image(StaticScreen which, const void *blob)
 {
-    if ((int)which < STATIC_SCREEN_COUNT) s_screen_img[which] = (const u8 *)blob;
+    if ((unsigned)which < STATIC_SCREEN_COUNT) s_screen_img[which] = (const u8 *)blob;
 }
 
 /* Non-zero if a baked backdrop is bound to a static screen. */
 int render_has_static_image(StaticScreen which)
 {
-    return (int)which < STATIC_SCREEN_COUNT && s_screen_img[which] != NULL;
+    return (unsigned)which < STATIC_SCREEN_COUNT && s_screen_img[which] != NULL;
 }
 
 /* Boot-splash convenience wrappers (the splash is just SCREEN_SPLASH's image). */
@@ -2170,20 +2917,41 @@ void render_set_splash(const void *blob) { render_set_static_image(SCREEN_SPLASH
 int  render_has_splash(void) { return render_has_static_image(SCREEN_SPLASH); }
 
 /* Copy a .bwimg body into the 5-plane static buffer and capture its palette. */
-static void static_load_image(const u8 *blob)
+/* A second, independently graded cut fits in unused lines of a BWIM.
+ * Copy only visible rows. All image widths, offsets and plane sizes are
+ * multiples of four for Exec CopyMemQuick, including the BWIM header. */
+#ifdef TARGET_AMIGA
+static void picture_copy(const u8 *src, u8 *dst, int n);
+#else
+static void picture_copy(const u8 *src, u8 *dst, int n)
 {
-    const u8 *body = blob + BWIMG_HDR;
+    int i;
+    for (i = 0; i < n; ++i) dst[i] = src[i];
+}
+#endif
+
+static int static_picture(const u8 *blob, int top, int rows, int y)
+{
+    const u8 *body, *pal;
     int p, k;
+    if (!blob) return 0;
+    body = blob + BWIMG_HDR;
+    pal = blob + BWIMG_PALOFF;
+    if (top) {
+        pal = body + BPL_SIZE * SPLANES - 68;
+        if (pal[0] != 'B' || pal[1] != 'W' || pal[2] != '1' || pal[3] != '7')
+            return 0;
+        pal += 4;
+    }
     for (p = 0; p < SPLANES; ++p)
-        for (k = 0; k < BPL_SIZE; ++k)
-            s_splanes[p][k] = body[p * BPL_SIZE + k];
+        picture_copy(body + p * BPL_SIZE + top * ROWB,
+                     s_splanes[p] + y * ROWB, rows * ROWB);
     for (k = 0; k < 32; ++k)
-        s_img_pal[k] = (u16)(((u16)blob[BWIMG_PALOFF + k * 2] << 8) |
-                              blob[BWIMG_PALOFF + k * 2 + 1]);
+        s_img_pal[k] = (u16)(((u16)pal[k * 2] << 8) | pal[k * 2 + 1]);
     s_img_active = 1;
+    return 1;
 }
 
-/* Byte-oriented 5-plane rect fill (edges masked, interior written whole). */
 static void spl_rect(int x, int y, int w, int h, u8 c)
 {
     int yy, p;
@@ -2193,6 +2961,13 @@ static void spl_rect(int x, int y, int w, int h, u8 c)
     if (x + w > SCREEN_W) w = SCREEN_W - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
     if (w <= 0 || h <= 0) return;
+    if (x == 0 && w == SCREEN_W && h >= 4) {
+        for (p = 0; p < SPLANES; ++p)
+            blt_fill(s_splanes[p] + y * ROWB,
+                     (u16)(((c >> p) & 1) ? 0xffff : 0), ROWB / 2, h, 0);
+        blit_sync();
+        return;
+    }
     for (p = 0; p < SPLANES; ++p) setb[p] = (u8)(((c >> p) & 1) ? 0xFF : 0x00);
     for (yy = 0; yy < h; ++yy) {
         int dy = y + yy, xl = x, xr = x + w - 1;
@@ -2240,15 +3015,78 @@ static void spl_glyph_slow(int cx, int y, const unsigned char *gly, u8 c,
                 spl_rect(cx + bit * sc, y + row * sc, sc, sc, c);
 }
 
+
+#ifdef TARGET_HOST
+#include <stdio.h>
+#endif
+
+/* ---- static-screen layout overlap detector (host only) ------------------ *
+ * The horizontal counter above catches a label that runs off the SCREEN; it
+ * cannot catch two labels that land on top of each other, and the shipped
+ * build had those too - a tagline at y=222 sitting under a blinking prompt at
+ * y=226, in an 8-pixel font, eating half of both.
+ *
+ * Each static screen is composed once from scratch, so two text boxes that
+ * intersect are a layout bug essentially every time.  spl_text records its
+ * box; the self-test asks for the count of intersecting pairs. */
+#ifdef TARGET_HOST
+#define TBOX_MAX 320
+int bw_verbose_layout;        /* set by the test to dump offending pairs */
+static s16 s_tbox[TBOX_MAX][4];
+
+static void tbox_add(int x, int y, int w, int h)
+{
+    /* Scale-1 body text only.  Scaled text is the logotypes, which are
+     * composed as deliberate layers - a full-width shadow pass under two
+     * separately coloured halves - and would be nothing but false positives. */
+    if (w && (y < 0 || y + h > SCREEN_H)) BW_PERF_ADD(clipped, 1);
+    if (h != 8) return;
+    if (s_tbox_n >= TBOX_MAX || w <= 0) return;
+    s_tbox[s_tbox_n][0] = (s16)x; s_tbox[s_tbox_n][1] = (s16)y;
+    s_tbox[s_tbox_n][2] = (s16)w; s_tbox[s_tbox_n][3] = (s16)h;
+    s_tbox_n++;
+}
+
+int render_text_overlaps(void)
+{
+    int i, j, n = 0;
+    for (i = 0; i < s_tbox_n; ++i)
+        for (j = i + 1; j < s_tbox_n; ++j) {
+            const s16 *a = s_tbox[i], *b = s_tbox[j];
+            int dx = a[0] - b[0], dy = a[1] - b[1];
+            if (!(a[0] < b[0] + b[2] && b[0] < a[0] + a[2] &&
+                  a[1] < b[1] + b[3] && b[1] < a[1] + a[3])) continue;
+            /* A bevel or drop shadow draws the SAME string one or two pixels
+             * off itself, on purpose.  That is a near-coincident pair of equal
+             * width, and it is not what this is looking for. */
+            if (dx > -3 && dx < 3 && dy > -3 && dy < 3 && a[2] == b[2]) continue;
+            if (bw_verbose_layout)
+                printf("      overlap: (%d,%d %dx%d) vs (%d,%d %dx%d)\n",
+                       a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            n++;
+        }
+    return n;
+}
+#else
+#define tbox_add(x, y, w, h)  ((void)0)
+#endif
+
 static void spl_text(int x, int y, const char *s, u8 c, int sc)
 {
     int cx = x;
+    { int nn = 0; const char *q = s; while (q && *q) { ++nn; ++q; }
+      tbox_add(x, y, nn * 8 * sc, 8 * sc); }
     for (; s != NULL && *s; ++s, cx += 8 * sc) {
         unsigned char ch = (unsigned char)*s;
         const unsigned char *gly;
         int row, sh, bytep;
         if (ch < FONT_FIRST || ch >= FONT_FIRST + FONT_COUNT) ch = '?';
         gly = font8x8[ch - FONT_FIRST];
+        /* Count letters the screen edge eats - see the text-fit check in the
+         * self-test.  Scaled text (sc != 1) takes the slow path by design and
+         * is only a bug when it also runs off the edge. */
+        if (*s != ' ' && (cx < 0 || cx + 8 * sc > SCREEN_W))
+            BW_PERF_ADD(clipped, 1);
         if (sc != 1 || cx < 0 || cx + 8 > SCREEN_W) {
             spl_glyph_slow(cx, y, gly, c, sc);  /* scaled / edge: exact clip */
             continue;
@@ -2303,13 +3141,60 @@ static void spl_disc(int cx, int cy, int r, u8 c)
 
 /* Ordered 50% dither of two colours over a rect - the pixel-artist's way to
  * fake the tones a 32-colour ramp can't hold (soft haloes, gradients, glass).
- * The checkerboard phase keys off (x+y) so adjacent rects tessellate. */
+ * The checkerboard phase keys off (x+y) so adjacent rects tessellate.
+ *
+ * Byte-wise, NOT per-pixel (the mirror of render_dither's fix): per row and
+ * plane the checkerboard is one repeating byte - 0x00/0xFF where the plane's
+ * two colour bits agree, 0x55/0xAA (row-parity phased) where they differ.
+ * The old spl_pset loop was the single biggest cost of composing a static
+ * screen: the controls card runs TWO near-full-screen dithers = ~160k
+ * five-plane read-modify-writes, seconds of pure black on a 7 MHz 68000 -
+ * measured at 3.4 s per compose in cycle-exact FS-UAE.  Every menu hop at
+ * the title (and every attract flip) paid it: the machine read as frozen,
+ * clicks landing in those windows were simply lost (the game loop was not
+ * sampling input), while the CIA-driven music played on - the exact
+ * "everything crawls / freezes but the audio is fine" field report. */
 static void spl_dither(int x, int y, int w, int h, u8 ca, u8 cb)
 {
-    int yy, xx;
-    for (yy = 0; yy < h; ++yy)
-        for (xx = 0; xx < w; ++xx)
-            spl_pset(x + xx, y + yy, (u8)(((x + xx + y + yy) & 1) ? ca : cb));
+    int yy, p;
+    u8 evenb[SPLANES], oddb[SPLANES];
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > SCREEN_W) w = SCREEN_W - x;
+    if (y + h > SCREEN_H) h = SCREEN_H - y;
+    if (w <= 0 || h <= 0) return;
+    for (p = 0; p < SPLANES; ++p) {
+        u8 a = (u8)((ca >> p) & 1);       /* bit where (X+Y) is odd  -> ca */
+        u8 b = (u8)((cb >> p) & 1);       /* bit where (X+Y) is even -> cb */
+        evenb[p] = (u8)((b ? 0xAA : 0) | (a ? 0x55 : 0));
+        oddb[p]  = (u8)((a ? 0xAA : 0) | (b ? 0x55 : 0));
+    }
+    for (yy = 0; yy < h; ++yy) {
+        int dy = y + yy, xl = x, xr = x + w - 1;
+        int bl = xl >> 3, br = xr >> 3, off = dy * ROWB, b;
+        if (bl == br) {
+            u8 mask = 0;
+            for (b = xl; b <= xr; ++b) mask |= (u8)(0x80 >> (b & 7));
+            for (p = 0; p < SPLANES; ++p) {
+                u8 pat = (u8)((dy & 1) ? oddb[p] : evenb[p]);
+                s_splanes[p][off + bl] =
+                    (u8)((s_splanes[p][off + bl] & ~mask) | (pat & mask));
+            }
+        } else {
+            u8 lmask = 0, rmask = 0;
+            for (b = xl; b < (bl + 1) * 8; ++b) lmask |= (u8)(0x80 >> (b & 7));
+            for (b = (br << 3); b <= xr; ++b)   rmask |= (u8)(0x80 >> (b & 7));
+            for (p = 0; p < SPLANES; ++p) {
+                u8 pat = (u8)((dy & 1) ? oddb[p] : evenb[p]);
+                int bb;
+                s_splanes[p][off + bl] =
+                    (u8)((s_splanes[p][off + bl] & ~lmask) | (pat & lmask));
+                for (bb = bl + 1; bb < br; ++bb) s_splanes[p][off + bb] = pat;
+                s_splanes[p][off + br] =
+                    (u8)((s_splanes[p][off + br] & ~rmask) | (pat & rmask));
+            }
+        }
+    }
 }
 
 /* A dithered ring (annulus) between r_in and r_out - the moon's soft halo. */
@@ -2623,64 +3508,51 @@ static void brief_overlay(void)
         "INTERROGATE", "MAKE THE ARREST", "COLLECT EVIDENCE", "STAY UNSEEN",
         "GET THE MEET ON TAPE"
     };
-    static const char hexd[] = "0123456789ABCDEF";
-    char caseno[12];
-    int y = 112, X = 18, W = SCREEN_W - 36;
+    char caseno[12], timer[8];
+    int y = 166, scale, step, n = 0, count = 0;
     u8 i, op = (u8)(g_campaign.selected + 1);
-
-    spl_text(X + 8, 32, "SURVEILLANCE ORDER", 24, 1);
-    brief_stamp(X + W - 92, 52, "EYES ONLY");
-
-    /* Case number, top-left under the header. */
+    while (g_game.hdr.title[n]) ++n;
+    scale = n <= 19 ? 2 : 1;
+    for (i = 0; i < g_game.hdr.objective_count; ++i)
+        if (!(g_game.objectives[i].flags & OF_HIDDEN)) ++count;
+    step = count <= 5 ? 13 : count == 6 ? 11 : count == 7 ? 10 : 9;
     caseno[0] = 'C'; caseno[1] = 'A'; caseno[2] = 'S'; caseno[3] = 'E';
     caseno[4] = ' '; caseno[5] = '8'; caseno[6] = '8'; caseno[7] = '-';
-    caseno[8] = hexd[(op >> 4) & 0xF]; caseno[9] = hexd[op & 0xF]; caseno[10] = 0;
-    spl_text(X + 8, 54, caseno, 15, 1);
-
-    /* Operation title, big, centred, with a hard shadow - scale 2 unless the
-     * name is long enough to overrun the folder, then scale 1. */
-    {
-        int tn = 0; const char *tt = g_game.hdr.title;
-        int tsc, tw, tx;
-        while (tt && *tt) { ++tn; ++tt; }
-        tsc = (tn * 16 <= W - 12) ? 2 : 1;
-        tw = tn * 8 * tsc;
-        tx = X + (W - tw) / 2;
-        spl_text(tx + 1, 73, g_game.hdr.title, 0, tsc);
-        spl_text(tx, 72, g_game.hdr.title, 24, tsc);
-    }
-    spl_rect(X + 8, 90, W - 16, 1, 18);
-
-    /* Field agent line. */
-    spl_text(X + 8, 98, "FIELD AGENT", 22, 1);
-    spl_text(X + 108, 98, sparrow_surname(), 24, 1);
-    spl_text(X + 184, 98, "/ SPARROW", 26, 1);
-
-    /* Objective checklist: a drawn box per line - a red-cornered box for the
-     * required, a hollow one for optional - then the typed objective. */
-    for (i = 0; i < g_game.hdr.objective_count && y < 206; ++i) {
+    caseno[8] = (char)('0' + op / 10); caseno[9] = (char)('0' + op % 10); caseno[10] = 0;
+    fmt_time(timer, g_game.hdr.time_limit);
+    spl_rect(0, 84, 320, 172, 1);
+    spl_rect(0, 84, 320, 1, 10);
+    spl_rect(0, 85, 320, 15, 2);
+    spl_text(12, 89, caseno, 10, 1);
+    spl_text(116, 89, "WIRE ORDER", 29, 1);
+    spl_text(260, 89, timer, 31, 1);
+    spl_text_c(scale == 2 ? 105 : 108, g_game.hdr.title, 31, scale);
+    spl_text_c(124, g_game.intro[0], 20, 1);
+    spl_text_c(135, g_game.intro[1], 20, 1);
+    spl_rect(12, 147, 296, 14, 2);
+    spl_rect(12, 147, 3, 14, 19);
+    spl_text(22, 151, "SPARROW", 26, 1);
+    spl_text(92, 151, sparrow_surname(), 31, 1);
+    spl_text(220, 151, "OBJECTIVES", 29, 1);
+    for (i = 0; i < g_game.hdr.objective_count; ++i) {
         Objective *o = &g_game.objectives[i];
         u8 opt = (u8)(!(o->flags & OF_REQUIRED));
-        const char *nm = o->type < OBJ_TYPE_COUNT ? onames[o->type] : "?";
-        spl_rect(X + 10, y, 8, 8, opt ? 15 : 20);       /* box border        */
-        spl_rect(X + 11, y + 1, 6, 6, 11);              /* box interior      */
-        if (!opt) { spl_pset(X + 11, y, 20); spl_pset(X + 17, y, 20);
-                    spl_pset(X + 11, y + 7, 20); spl_pset(X + 17, y + 7, 20); }
-        spl_text(X + 24, y, nm, (u8)(opt ? 16 : 24), 1);
-        if (opt) spl_text(X + W - 52, y, "(OPT)", 15, 1);
-        y += 15;
+        const char *nm = g_game.caption[i][0] ? g_game.caption[i] :
+                         o->type < OBJ_TYPE_COUNT ? onames[o->type] : "?";
+        if (o->flags & OF_HIDDEN) continue;
+        spl_rect(23, y, 7, 7, opt ? 29 : 10);
+        spl_rect(24, y + 1, 5, 5, 1);
+        spl_text(40, y, nm, opt ? 29 : 31, 1);
+        if (opt) spl_text(232, y, "OPTIONAL", 29, 1);
+        y += step;
     }
-
-    /* the "PRESS FIRE TO DEPLOY" prompt blinks (drawn by static_animate). */
+    spl_rect(0, 237, 320, 1, 3);
 }
 
-/* Compose the briefing: a baked hero-art backdrop if one is bound (the live
- * text then reads as ink on the painted dossier), else the procedural folder -
- * then the live mission text over whichever it was. */
 static void static_brief(void)
 {
     if (s_screen_img[SCREEN_BRIEF] != NULL)
-        static_load_image(s_screen_img[SCREEN_BRIEF]);   /* paint + palette   */
+        static_picture(s_screen_img[SCREEN_BRIEF], 0, 84, 0);   /* paint + palette   */
     else
         brief_backdrop();                                /* procedural folder */
     brief_overlay();                                     /* the live text     */
@@ -2749,56 +3621,50 @@ static void ending_backdrop(void)
 /* The live epilogue text - the case's final verdict, the chosen ending's
  * narration and personal coda, and the rookie who carried it - over whichever
  * ending backdrop is showing (baked art or the procedural dawn). */
+/* A dark backing plate for narration laid over ART.  The epilogue prints over
+ * the lamp glow, the defeat card over falling rain and the briefing over a
+ * rubber stamp - text drawn straight onto any of them loses whole lines.  The
+ * plate is a flat dark band with a faint rule top and bottom, so it reads as
+ * a caption card rather than a hole. */
+static void spl_text_plate(int y, int h)
+{
+    spl_rect(12, y, 296, h, 2);
+    spl_rect(12, y, 296, 1, 3);
+    spl_rect(12, y + h - 1, 296, 1, 3);
+}
+
 static void ending_overlay(void)
 {
     u8 final = case_final_verdict();
-    u8 tcol = (u8)(endings_choice() == FC_FIRE ? 19 :        /* red / burn   */
-                   endings_choice() == FC_DEAL ? 26 : 23);   /* gold / cold  */
-    u8 vcol;
+    u8 tcol = (u8)(endings_choice() == FC_FIRE ? 19 :
+                   endings_choice() == FC_DEAL ? 26 : 10);
     const char *line;
     char num[6];
-    int i, y;
-
-    spl_text_c(12, "THE CICERO TAPES", 20, 1);
-    spl_text_c(26, endings_title(), tcol, 2);           /* the chosen ending */
-
-    spl_rect(48, 48, SCREEN_W - 96, 1, 18);
-    /* the ending's narration, line by line (doc 11 s11) */
-    y = 58;
-    for (i = 0; (line = endings_line((u8)i)) != 0; ++i) {
-        spl_text_c(y, line, 30, 1);
-        y += 12;
-    }
-
-    /* the personal coda, selected by the trust SPARROW carries out (doc 04) */
-    spl_rect(48, 128, SCREEN_W - 96, 1, 18);
-    spl_text_c(136, endings_coda(), 15, 1);
-    /* a flag-aware beat: did the reel take Sloan down too? (VERDICT road) */
+    int i;
+    spl_rect(0, 74, 320, 182, 1);
+    spl_rect(0, 74, 320, 1, tcol);
+    spl_text_c(81, endings_title(), tcol, 2);
+    for (i = 0; (line = endings_line((u8)i)) != 0; ++i)
+        spl_text_c(102 + i * 11, line, 31, 1);
+    spl_text_c(161, endings_coda(), 20, 1);
     if (endings_epilogue_tag()[0])
-        spl_text_c(148, endings_epilogue_tag(), 20, 1);
-
-    /* the case's aggregate standing, its procedural health, and the agent */
-    vcol = (u8)(final == VERDICT_AIRTIGHT ? 26 : final == VERDICT_SOLID ? 24 :
-                final == VERDICT_WEAK ? 22 : 19);
-    spl_text_c(160, "THE CASE STANDS", 17, 1);
-    spl_text_c(172, verdict_name(final), vcol, 1);
-    /* a flag-aware procedural note: a cracked warrant, an attacked chain */
+        spl_text_c(172, endings_epilogue_tag(), 20, 1);
+    spl_rect(8, 185, 304, 15, 2);
+    spl_text(14, 189, "CASE", 29, 1);
+    spl_text(54, 189, verdict_name(final), final <= VERDICT_WEAK ? 10 : 26, 1);
+    spl_text(135, 189, "PTS", 29, 1);
+    fmt_uint(num, g_campaign.total_score);  spl_text(166, 189, num, 31, 1);
+    spl_text(220, 189, "TRUST", 29, 1);
+    fmt_uint(num, g_campaign.rookie.trust); spl_text(270, 189, num, 31, 1);
     if (endings_case_note()[0])
-        spl_text_c(184, endings_case_note(), 21, 1);
-    spl_text(84, 198, "XP", 17, 1);
-    fmt_uint(num, g_campaign.rookie.xp);    spl_text(112, 198, num, 30, 1);
-    spl_text(168, 198, "TRUST", 17, 1);
-    fmt_uint(num, g_campaign.rookie.trust); spl_text(216, 198, num, 30, 1);
-    spl_text_c(216, "A DAVE ABELLAN GAME", 20, 1);   /* the author's credit */
-    /* "PRESS FIRE" prompt blinks (drawn by static_animate). */
+        spl_text_c(205, endings_case_note(), 29, 1);
+    spl_text_c(223, "A DAVE ABELLAN GAME", 20, 1);
 }
 
-/* Compose the epilogue: a baked dawn cityscape if one is bound, else the
- * procedural dawn - then the live verdict/narration over it. */
 static void static_ending(void)
 {
     if (s_screen_img[SCREEN_ENDING] != NULL)
-        static_load_image(s_screen_img[SCREEN_ENDING]);
+        static_picture(s_screen_img[SCREEN_ENDING], 0, 74, 0);
     else
         ending_backdrop();
     ending_overlay();
@@ -2827,12 +3693,19 @@ static void defeat_backdrop(void)
 
     /* Cold rain over the dark field - sparse dithered streaks, heavier low. */
     {
-        int rx, ry, seed = 0x1F3B;
+        /* u32, not int: signed overflow is undefined, and this multiply
+         * overflows on the very first step (UBSAN: "7995 * 1103515245 cannot
+         * be represented in type 'int'").  Unsigned wrap is defined and gives
+         * the identical sequence on two's-complement, so the rain falls in
+         * exactly the same places - this is a correctness fix, not a visual
+         * change. */
+        u32 seed = 0x1F3Bu;
+        int rx, ry;
         for (rx = 0; rx < 90; ++rx) {
-            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            seed = (seed * 1103515245u + 12345u) & 0x7fffffffu;
             {
-                int px_ = (seed >> 8) % SCREEN_W;
-                int py_ = 6 + ((seed >> 3) % (SCREEN_H - 12));
+                int px_ = (int)((seed >> 8) % SCREEN_W);
+                int py_ = 6 + (int)((seed >> 3) % (SCREEN_H - 12));
                 int len = 2 + (py_ >> 6);              /* longer near the ground */
                 for (ry = 0; ry < len; ++ry) spl_pset(px_, py_ + ry, 14);
             }
@@ -2856,31 +3729,38 @@ static void defeat_backdrop(void)
  * defeat backdrop is showing (baked art or the procedural rain). */
 static void defeat_overlay(void)
 {
-    const char *hdr, *sub;
+    const char *hdr, *sub, *lead;
     switch (g_game.fail_reason) {
-        case FAIL_EVIDENCE: hdr = "EVIDENCE LOST";  sub = "THE FILE IS ASH."; break;
-        case FAIL_TIME:     hdr = "WINDOW CLOSED";  sub = "THEY SLIPPED THE NET."; break;
-        default:            hdr = "AGENT DOWN";     sub = "THE CASE DIES WITH HIM."; break;
+        case FAIL_EVIDENCE:
+            hdr = "EVIDENCE LOST"; sub = "THE FILE IS ASH.";
+            lead = "NO CHARGES IN CICERO INQUIRY"; break;
+        case FAIL_TIME:
+            hdr = "WINDOW CLOSED"; sub = "THEY SLIPPED THE NET.";
+            lead = "RAID FINDS ONLY AN EMPTY ROOM"; break;
+        case FAIL_CAPTURED:
+            hdr = "AGENT TAKEN"; sub = "THEY KNOW HIS NAME.";
+            lead = "OFFICER MISSING IN CICERO"; break;
+        case FAIL_ESCORT_LOST:
+            hdr = "WITNESS LOST"; sub = "THE ONLY VOICE WE HAD.";
+            lead = "KEY WITNESS FOUND DEAD"; break;
+        default:
+            hdr = "AGENT DOWN"; sub = "HE NEVER MADE IT BACK TO THE VAN.";
+            lead = "UNIDENTIFIED MAN FOUND IN CICERO"; break;
     }
-    spl_text_c(78, hdr, 19, 2);                     /* red, large */
-    spl_text_c(104, sub, 30, 1);
-    spl_text_c(134, g_game.hdr.title, 15, 1);
-    spl_text_c(150, "OPERATION FAILED", 21, 1);
-
-    /* Adler's three inches on page fourteen: the city does not notice.  That
-     * is the punishment (doc 04 s6 / doc 11 s11 failure sample). */
-    spl_text_c(184, "BEACON, PAGE 14, THREE INCHES:", 12, 1);
-    spl_text_c(196, "UNIDENTIFIED MAN FOUND, CICERO.", 15, 1);
-    spl_text_c(214, "THE CITY DID NOT NOTICE.", 21, 1);
-    /* "PRESS FIRE" prompt blinks (drawn by static_animate). */
+    spl_rect(0, 114, 320, 142, 1);
+    spl_rect(0, 114, 320, 1, 19);
+    spl_text_c(122, g_game.hdr.title, 29, 1);
+    spl_text_c(138, hdr, 19, 2);
+    spl_text_c(162, sub, 31, 1);
+    spl_text_plate(181, 43);
+    spl_text_c(189, "THE BEACON    /    PAGE 14", 10, 1);
+    spl_text_c(205, lead, 20, 1);
 }
 
-/* Compose the defeat: a baked rain-noir scene if one is bound, else procedural
- * - then the live failure verdict over it. */
 static void static_defeat(void)
 {
     if (s_screen_img[SCREEN_DEFEAT] != NULL)
-        static_load_image(s_screen_img[SCREEN_DEFEAT]);
+        static_picture(s_screen_img[SCREEN_DEFEAT], 0, 114, 0);
     else
         defeat_backdrop();
     defeat_overlay();
@@ -2891,40 +3771,34 @@ static void static_defeat(void)
 static void static_controls(void)
 {
     /* Eleven order hotkeys, laid out 6 + 5 (matches input.c's rawkey table). */
-    static const char *col1[6] = { "O  MOVE", "W  WAIT", "H  HIDE",
-                                   "S  SEARCH", "B  BUG", "T  SHADOW" };
-    static const char *col2[5] = { "P  PHOTO", "I  INTERR", "A  ARREST",
-                                   "R  RETREAT", "U  USE ITEM" };
+    static const char *keys[6] = {"CLICK / RET","TAB / JOY 2","F1 / F2","SPACE","1-4 / M","D / ESC"};
+    static const char *acts[6] = {"CONTEXT ACTION","ORDER MENU","PAUSE / FAST X4","RECORD UNTIL FILED","CHANNEL / MARK","GO DARK / BACK"};
+    static const char *orders[11] = {"O MOVE","W WAIT","H HIDE","S SEARCH","B BUG","T SHADOW",
+                                      "P PHOTO","I QUESTION","A ARREST","R RETREAT","U DIVERT"};
     int i;
-    spl_rect(0, 0, SCREEN_W, SCREEN_H, 2);
-    spl_rect(0, 0, SCREEN_W, 22, 18);
-    spl_text(8, 7, "FIELD MANUAL - CONTROLS", 31, 1);
-    spl_text_c(30, "-- KNOW YOUR RIG --", 20, 1);
-    spl_rect(16, 42, 288, 198, 12);
-    spl_rect(18, 44, 284, 194, 1);
-
-    spl_text(28, 52, "MOVEMENT", 23, 1);
-    spl_rect(28, 61, 264, 1, 18);
-    spl_text(40, 66, "MOUSE P1 JOY P2 OR ARROWS", 30, 1);
-    spl_text(40, 76, "STEER THE CURSOR AND THE AGENT", 15, 1);
-
-    spl_text(28, 92, "ACTION", 23, 1);
-    spl_rect(28, 101, 264, 1, 18);
-    spl_text(40, 104, "L-CLICK / RETURN", 30, 1);  spl_text(184, 104, "SELECT", 15, 1);
-    spl_text(40, 112, "ESC", 30, 1);            spl_text(184, 112, "BACK", 15, 1);
-    spl_text(40, 120, "TAB", 30, 1);            spl_text(184, 120, "MAP - ORDERS", 15, 1);
-    spl_text(40, 128, "F1", 30, 1);             spl_text(184, 128, "PAUSE", 15, 1);
-    spl_text(40, 136, "SPACE 1-4 M D", 30, 1);  spl_text(184, 136, "REC/CH/MARK/DARK", 15, 1);
-
-    spl_text(28, 142, "ORDERS  (HOTKEYS)", 23, 1);
-    spl_rect(28, 151, 264, 1, 18);
+    spl_rect(0, 0, 320, 256, 1);
+    spl_rect(0, 0, 320, 32, 2);
+    spl_rect(0, 31, 320, 1, 10);
+    spl_text(16, 9, "FIELD MANUAL", 31, 2);
+    brief_stamp(228, 7, "UNIT 07");
+    spl_text(16, 42, "MOUSE P1   JOYSTICK P2   ARROWS", 26, 1);
+    spl_text(16, 54, "PICK A FLOOR TILE, FACE OR EXIT.", 20, 1);
+    spl_text_plate(69, 81);
     for (i = 0; i < 6; ++i) {
-        int y = 156 + i * 9;
-        spl_text(40, y, col1[i], 30, 1);
-        if (i < 5) spl_text(170, y, col2[i], 30, 1);
+        spl_text(22, 76 + 12*i, keys[i], 10, 1);
+        spl_text(136, 76 + 12*i, acts[i], 31, 1);
     }
-    spl_text_c(214, "TAPE ROLLS ON SPACE. TAPE IS FINITE.", 20, 1);
-    /* "PRESS FIRE TO RETURN" prompt blinks (drawn by static_animate). */
+    spl_text(16, 158, "RADIO ORDERS", 29, 1);
+    spl_rect(120, 161, 184, 1, 3);
+    for (i = 0; i < 11; ++i) {
+        char key[2];
+        int x = i < 6 ? 20 : 172;
+        int y = 172 + 11 * (i % 6);
+        key[0] = orders[i][0]; key[1] = 0;
+        spl_rect(x - 3, y - 1, 14, 9, 3);
+        spl_text(x, y, key, 10, 1);
+        spl_text(x + 22, y, orders[i] + 2, 31, 1);
+    }
 }
 
 /* Case-code entry: the static dossier card; the live code line, cursor and
@@ -2949,50 +3823,51 @@ void render_set_code_line(const char *code, u8 cursor, u8 status)
 
 static void static_code(void)
 {
-    spl_rect(0, 0, SCREEN_W, SCREEN_H, 2);
-    spl_rect(0, 0, SCREEN_W, 22, 18);
-    spl_text(8, 7, "CASE CODE", 31, 1);
-    spl_text_c(30, "-- RESTORE AN OPERATION --", 20, 1);
-    spl_rect(16, 44, 288, 178, 12);
-    spl_rect(18, 46, 284, 174, 1);
-    spl_text_c(58, "ENTER THE CODE FROM YOUR", 15, 1);
-    spl_text_c(70, "LAST EVIDENCE BOARD", 15, 1);
-    /* the code slots + status are live (drawn by static_animate) */
-    spl_text(36, 168, "LEFT/RIGHT", 23, 1);  spl_text(140, 168, "PICK A SLOT", 15, 1);
-    spl_text(36, 180, "UP/DOWN", 23, 1);     spl_text(140, 180, "CHANGE LETTER", 15, 1);
-    spl_text(36, 192, "FIRE", 23, 1);        spl_text(140, 192, "VERIFY CODE", 15, 1);
-    spl_text(36, 204, "ESC", 23, 1);         spl_text(140, 204, "BACK TO TITLE", 15, 1);
+    static const char *keys[4] = {"LEFT / RIGHT","UP / DOWN","FIRE","ESC"};
+    static const char *acts[4] = {"SELECT SLOT","CHANGE LETTER","VERIFY CODE","BACK TO TITLE"};
+    int i;
+    spl_rect(0, 0, 320, 256, 1);
+    spl_rect(0, 0, 320, 32, 2);
+    spl_rect(0, 31, 320, 1, 10);
+    spl_text(16, 9, "CASE CODE", 31, 2);
+    brief_stamp(212, 7, "EYES ONLY");
+    spl_text_c(51, "RESTORE AN OPERATION", 26, 1);
+    spl_text_c(68, "USE THE CODE ON THE EVIDENCE BOARD", 29, 1);
+    spl_text_plate(89, 39);
+    spl_text_plate(166, 72);
+    for (i = 0; i < 4; ++i) {
+        spl_text(28, 176 + i*15, keys[i], 10, 1);
+        spl_text(164, 176 + i*15, acts[i], 31, 1);
+    }
 }
 
-/* Boot teletype: the Cicero brief types itself onto a secure terminal, one
- * character per frame, phosphor green, then the directive stamp slams in.
- * The typing is pure s_sframe-driven accumulation into the static buffer. */
 static const char *k_intro_lines[12] = {
-    "FROM: DIRECTOR, ORGANIZED CRIME DESK",
-    "TO:   UNIT 7 - MOBILE SURVEILLANCE",
+    "AT 02:10 OUR MAN IN CICERO CALLED.",
+    "HE SAID TWO WORDS. THEN STATIC.",
     "",
-    "THE OUTFIT IS MOVING MONEY THROUGH",
-    "CICERO AGAIN.  WAREHOUSES.  UNIONS.",
-    "COPS ON THE PAYROLL.  WITNESSES GO",
-    "QUIET, OR GO MISSING.",
+    "    > CHECK PAYROLL.",
     "",
-    "YOU GET A VAN, A WIRE, AND ONE",
-    "GREEN AGENT WHO TRUSTS YOU.",
+    "THE OUTFIT HAS MEN ON THE INSIDE.",
+    "TONIGHT WE FIND OUT WHO SIGNS",
+    "THEIR CHECKS.",
     "",
-    "BUILD THE CASE.  KEEP HIM ALIVE."
+    "SPARROW IS WEARING THE WIRE.",
+    "YOU ARE THE VOICE IN HIS EAR.",
+    "GET THE TAPE. BRING HIM HOME."
 };
-static u16 s_type_prev;                  /* characters already typed */
+static u16 s_type_prev;
 
 static void static_intro(void)
 {
-    spl_rect(0, 0, SCREEN_W, SCREEN_H, 0);
-    spl_rect(0, 0, SCREEN_W, 20, 18);               /* red classification bar */
-    spl_text(8, 6, "SECURE TELETYPE - EYES ONLY", 31, 1);
-    spl_text(252, 6, "NOV 88", 24, 1);
-    spl_rect(16, 30, SCREEN_W - 32, 1, 27);         /* dim phosphor rules     */
-    spl_rect(16, 226, SCREEN_W - 32, 1, 27);
+    if (!static_picture(s_screen_img[SCREEN_ENDING], 74, 84, 0))
+        static_picture(s_screen_img[SCREEN_BRIEF], 0, 84, 0);
+    spl_rect(0, 84, 320, 1, 10);
+    spl_rect(0, 85, 320, 15, 2);
+    spl_text(16, 89, "UNIT 07   /   SECURE TELETYPE", 31, 1);
+    spl_text(256, 89, "NOV 88", 10, 1);
+    spl_rect(12, 108, 2, 118, 3);
+    spl_rect(12, 234, 296, 1, 3);
     s_type_prev = 0;
-    /* the message itself types in per frame (static_animate) */
 }
 
 /* Total characters across the teletype lines (blank lines cost nothing). */
@@ -3032,12 +3907,22 @@ static void intro_locate(u16 index, int *line, int *col)
  * of a frozen screen.  Composed at full brightness by render_loading_card. */
 static void loading_compose(void)
 {
-    int p, k, x;
+    int k, x;
     int dx = 100, dy = 78, dw = 120, dh = 44;
-    s_img_active = 0;                    /* the card draws in the noir palette */
-    for (p = 0; p < SPLANES; ++p)
-        for (k = 0; k < BPL_SIZE; ++k) s_splanes[p][k] = 0;
+    s_img_active = 0;
     static_set_bands(NULL, 0);
+    spl_rect(0, 0, SCREEN_W, SCREEN_H, 0);
+    if (static_picture(s_screen_img[SCREEN_DEFEAT], 114, 106, 42)) {
+        spl_text(14, 17, "UNIT 07   /   CASE FILES", 29, 1);
+        spl_text(238, 17, "READING", 10, 1);
+        spl_rect(0, 39, SCREEN_W, 1, 3);
+        spl_rect(0, 149, SCREEN_W, 1, 3);
+        spl_text_c(169, "LOADING", 31, 2);
+        if (g_campaign.selected < CAMPAIGN_COUNT)
+            spl_text_c(197, k_case_titles[g_campaign.selected], 10, 1);
+        spl_text_c(229, "KEEP DISK IN DRIVE", 29, 1);
+        return;
+    }
 
     /* The surveillance wire, strung across the top - the house motif. */
     for (x = 0; x < SCREEN_W; ++x) {
@@ -3097,13 +3982,43 @@ static void static_compose(StaticScreen which)
 {
     int p, k;
     s_img_active = 0;                    /* a procedural screen owns the palette */
-    if (which == SCREEN_SPLASH && s_screen_img[SCREEN_SPLASH] != NULL) {
+    if ((which == SCREEN_SPLASH || which == SCREEN_TITLE) && s_screen_img[SCREEN_SPLASH]) {
         static_set_bands(NULL, 0);       /* a finished picture needs no bands */
-        static_load_image(s_screen_img[SCREEN_SPLASH]);  /* planes + palette   */
+        if (which == SCREEN_SPLASH) {
+            spl_rect(0, 0, SCREEN_W, SCREEN_H, 0);
+            if (!static_picture(s_screen_img[SCREEN_BRIEF], 84, 124, 66))
+                static_picture(s_screen_img[SCREEN_SPLASH], 0, 214, 0);
+            else {
+                spl_text_c(20, "CHICAGO", 31, 2);
+                spl_text_c(44, "NOVEMBER 1988", 10, 1);
+                spl_rect(0, 64, 320, 1, 3);
+                spl_rect(0, 191, 320, 1, 3);
+            }
+            spl_text_c(222, "A DAVE ABELLAN GAME", 20, 1);
+        } else {
+            static_picture(s_screen_img[SCREEN_SPLASH], 0, 214, 0);
+            spl_rect(0, 214, 320, 42, 0);
+            spl_rect(18, 221, 64, 1, 3);
+            spl_rect(238, 221, 37, 1, 3);
+            spl_text(282, 218, BW_VERSION, 29, 1);
+            spl_text_c(218, "THE CICERO TAPES", 20, 1);
+        }
         return;
     }
+#ifdef TARGET_AMIGA
+    /* The five planes are one contiguous chip block: clear them with two
+     * blitter fills (the 1024-line hardware cap forces the split) instead
+     * of 51 K CPU byte-writes - the blitter does it in ~7 ms while the
+     * palette is already blacked.  blit_sync() before the CPU paints. */
+    (void)p; (void)k;
+    blt_fill(s_splanes[0], 0, ROWB / 2, 1024, 0);
+    blt_fill(s_splanes[0] + 1024 * ROWB, 0, ROWB / 2,
+             (BPL_SIZE * SPLANES) / ROWB - 1024, 0);
+    blit_sync();
+#else
     for (p = 0; p < SPLANES; ++p)
         for (k = 0; k < BPL_SIZE; ++k) s_splanes[p][k] = 0;
+#endif
     static_set_bands(NULL, 0);          /* screens with gradients re-set them */
     if (which == SCREEN_BRIEF)         static_brief();
     else if (which == SCREEN_ENDING)   static_ending();
@@ -3139,19 +4054,13 @@ static void static_spark(void)
  * milliseconds on a 7 MHz 68000 drawing into the visible buffer - one of the
  * costs that made the real A500+ crawl.  Only one static screen animates at
  * a time, so a single phase latch serves every caller. */
-static void static_prompt_blink(int y, const char *txt, u8 bg)
+/* Recolour the glyphs in place without ever erasing the live frame. */
+static void static_prompt_pulse(int y, const char *txt)
 {
-    static u8 s_blink_prev = 0xFF;
-    u8 on = (u8)((((s_sframe / 24) & 1) == 0) ? 1 : 0);
-    if (s_sframe <= 1) s_blink_prev = 0xFF;     /* fresh screen: force draw */
-    if (on == s_blink_prev) return;
-    s_blink_prev = on;
-    spl_rect(0, y - 1, SCREEN_W, 10, bg);
-    if (on) spl_text_c(y, txt, 22, 1);
+    if (s_sframe == 1 || (s_sframe & 31) == 0)
+        spl_text_c(y, txt, (u8)((s_sframe & 32) ? 31 : 10), 1);
 }
 
-/* Deliver the static screen's copper bands at the current fade level (host:
- * decode-time, so a no-op; Amiga: rewrites the static copper's band slots). */
 static void static_band_load(u8 level);
 
 /* Load the 32-colour palette scaled by the fade level (0=black .. 16=full). */
@@ -3209,7 +4118,17 @@ static void static_animate(StaticScreen which)
     s_sframe++;
     if (s_sframe == 1) s_fade_prev = 0xFF;     /* fresh screen: force delivery */
     if (s_fade < 16) s_fade++;
-    if (which == SCREEN_TITLE) {
+    if (which == SCREEN_TITLE && s_img_active && s_sframe >= 16 &&
+        (s_sframe & 7u) == 0) {
+        /* Pulse the rear lamps and their short reflections, never the
+         * title lettering. The glass itself is painted in the source. */
+        u8 c = (u8)((s_sframe & 63u) < 16 ? 31 : 10);
+        spl_rect(19, 160, 4, 2, c);
+        spl_rect(69, 160, 4, 2, c);
+        spl_rect(19, 191, 3, 1, c == 31 ? 20 : 19);
+        spl_rect(68, 189, 4, 1, c == 31 ? 20 : 19);
+    }
+    if (which == SCREEN_TITLE && !s_img_active) {
         /* The atmosphere belt runs every OTHER frame: ~200 read-modify-write
          * pixel ops across five planes cost real milliseconds on a 68000
          * that is ALSO losing chip-bus slots to a 5-bitplane display (the
@@ -3220,51 +4139,61 @@ static void static_animate(StaticScreen which)
             static_spark();
             title_atmosphere();
         }
-        static_prompt_blink(240, "FIRE BEGIN   DOWN CONTROLS   UP CODE", 1);
+        /* THE LOGO BREATHES.  Past the fade the title was a still picture with
+         * a blinking prompt - measured at 0.2% of the screen changing, twice a
+         * second.  The chrome sweep down the lockup is already a copper band
+         * table, so ROLLING it costs nothing but a few register writes: the
+         * highlight travels down BLACK WIRE's face like light moving over
+         * steel, and the sodium glow at the roofline pulses with it.  Pure
+         * copper - no CPU, no blitter, no extra chip bandwidth. */
+        if (s_fade >= 16) {
+            static const u16 k_sheen[8] = { 0xFFF, 0xCDE, 0x9AB, 0x678,
+                                            0x456, 0x678, 0x9AB, 0xCDE };
+            static const u16 k_hot[8]   = { 0xF87, 0xF65, 0xC22, 0xA11,
+                                            0x800, 0xA11, 0xC22, 0xF65 };
+            u8 ph = (u8)((s_sframe >> 2) & 7);
+            u8 i;
+            for (i = 0; i < s_sband_count; ++i) {
+                if (s_sbands[i].index == 30)
+                    s_sbands[i].rgb = k_sheen[(ph + i) & 7];
+                else if (s_sbands[i].index == 19)
+                    s_sbands[i].rgb = k_hot[(ph + i) & 7];
+                else if (s_sbands[i].index == 1 && s_sbands[i].y == 145)
+                    s_sbands[i].rgb = (u16)(0x940 + ((ph & 3) << 4));
+            }
+            static_band_load(s_fade);
+        }
+    }
+    if (which == SCREEN_TITLE) {
+        static_prompt_pulse(239, "FIRE START   DOWN MANUAL   UP CODE");
     } else if (which == SCREEN_BRIEF) {
-        static_prompt_blink(232, "PRESS FIRE TO DEPLOY", 1);
-    } else if (which == SCREEN_ENDING) {
-        static_prompt_blink(232, "PRESS FIRE", 1);
-    } else if (which == SCREEN_DEFEAT) {
-        static_prompt_blink(232, "PRESS FIRE", 0);
+        static_prompt_pulse(243, "FIRE TO DEPLOY");
+    } else if (which == SCREEN_ENDING || which == SCREEN_DEFEAT) {
+        static_prompt_pulse(240, "PRESS FIRE");
     } else if (which == SCREEN_CONTROLS) {
-        static_prompt_blink(226, "PRESS FIRE TO RETURN", 1);
+        static_prompt_pulse(242, "FIRE TO RETURN");
     } else if (which == SCREEN_INTRO) {
-        /* Type the brief: one character per frame; a phosphor cursor rides
-         * the write head, and the directive stamp slams in once it is done. */
         u16 total = intro_total_chars();
         u16 want = (u16)(s_sframe < total ? s_sframe : total);
         int line, col;
         if (s_type_prev < total) {              /* erase the old cursor      */
             intro_locate(s_type_prev, &line, &col);
-            spl_rect(24 + col * 8, 44 + line * 12, 8, 9, 0);
+            spl_rect(24 + col * 8, 108 + line * 10, 8, 9, 0);
         }
         while (s_type_prev < want) {            /* reveal new characters     */
             char one[2];
             intro_locate(s_type_prev, &line, &col);
             one[0] = k_intro_lines[line][col]; one[1] = 0;
-            spl_text(24 + col * 8, 44 + line * 12, one,
-                     (u8)(line < 2 ? 15 : 26), 1);
+            spl_text(24 + col * 8, 108 + line * 10, one,
+                     (u8)(line == 3 ? 10 : line < 9 ? 26 : 31), 1);
             s_type_prev++;
         }
         if (want < total) {                     /* the write head            */
             intro_locate(want, &line, &col);
             if ((s_sframe / 6) & 1)
-                spl_rect(24 + col * 8, 44 + line * 12, 8, 9, 26);
-        } else if (s_sframe > (u16)(total + 30)) {
-            /* the stamp: THE CICERO DIRECTIVE, boxed in red.  It slams in
-             * ONCE - redrawing the box and its text every frame kept a real
-             * 68000 busy for nothing (the pixels never change). */
-            if (s_sframe == (u16)(total + 31)) {
-                spl_rect(52, 196, 216, 24, 0);
-                spl_rect(52, 196, 216, 1, 19);
-                spl_rect(52, 219, 216, 1, 19);
-                spl_rect(52, 196, 1, 24, 19);
-                spl_rect(267, 196, 1, 24, 19);
-                spl_text_c(204, "THE CICERO DIRECTIVE", 19, 1);
-            }
-            static_prompt_blink(236, "PRESS FIRE", 0);
+                spl_rect(24 + col * 8, 108 + line * 10, 8, 9, 26);
         }
+        static_prompt_pulse(241, "FIRE TO CONTINUE");
     } else if (which == SCREEN_CODE) {
         /* Live code line: 18 slots, the cursor slot underlined and blinking.
          * Repainted only when the line/cursor CHANGED or the caret blink
@@ -3277,7 +4206,7 @@ static void static_animate(StaticScreen which)
             int x0 = (SCREEN_W - CODE_CHARS * 14) / 2, i;
             s_code_dirty = 0;
             s_caret_prev = caret_on;
-            spl_rect(x0 - 6, 96, CODE_CHARS * 14 + 12, 40, 1);  /* the band  */
+            spl_rect(x0 - 6, 96, CODE_CHARS * 14 + 12, 24, 2);  /* the band  */
             for (i = 0; i < CODE_CHARS && s_code_line[i]; ++i) {
                 char one[2];
                 u8 cur = (u8)(i == s_code_cursor);
@@ -3289,13 +4218,13 @@ static void static_animate(StaticScreen which)
                 else
                     spl_rect(x0 + i * 14 + 1, 114, 12, 2, (u8)(cur ? 18 : 13));
             }
-            spl_rect(0, 140, SCREEN_W, 12, 1);                  /* status    */
+            spl_rect(12, 140, 296, 12, 1);                  /* status    */
             if (s_code_status == 1)
-                spl_text_c(142, "CODE REJECTED - CHECK IT AGAINST THE BOARD", 19, 1);
+                spl_text_c(142, "CODE REJECTED - CHECK YOUR LETTERS", 19, 1);
             else if (s_code_status == 2)
                 spl_text_c(142, "CODE ACCEPTED - CASE RESTORED", 26, 1);
             else
-                spl_text_c(142, "THE WIRE REMEMBERS WHAT YOU TYPE", 15, 1);
+                spl_text_c(142, "READY FOR CASE CODE", 15, 1);
         }
     }
     if (s_fade != s_fade_prev) {               /* deliver only on change */
@@ -3354,6 +4283,25 @@ static void blt_fill(u8 *dst, u16 value, int words, int lines, int dmod)
     }
 }
 
+static void blt_fill_masked(u8 *dst, u16 value, int words, int lines,
+                            int dmod, u16 fwm, u16 lwm)
+{
+    int l, w;
+    for (l = 0; l < lines; ++l) {
+        for (w = 0; w < words; ++w) {
+            u16 m = 0xFFFF;
+            u16 d;
+            if (w == 0) m &= fwm;
+            if (w == words - 1) m &= lwm;
+            d = (u16)(((u16)dst[0] << 8) | dst[1]);
+            d = (u16)((value & m) | (d & (u16)~m));   /* (A&B)|(~A&C) */
+            dst[0] = (u8)(d >> 8); dst[1] = (u8)(d & 0xFF);
+            dst += 2;
+        }
+        dst += dmod;
+    }
+}
+
 static u8 s_hb_radar[RADAR_PLAQ_BB * BPLANES * RADAR_PLAQ_MAXH];
 
 void render_init(void)
@@ -3380,6 +4328,8 @@ void render_set_palette(const u16 *pal, u8 count)
 }
 
 void render_end_frame(void) { }        /* host present is render_screenshot() */
+
+static void render_aim_front(int on) { (void)on; }   /* one buffer on host */
 
 /* Leaving a static screen just drops the flag; the game buffers are untouched. */
 static void static_leave(void) { s_static_active = 0; }
@@ -3549,6 +4499,16 @@ int render_bob_verify(void)
         if (cn != 0) fails++;
     }
 
+    /* An interpolating head/foot may leave the map by several pixels.
+     * Preserve both the clock and the objective bar on those frames. */
+    clear_game_planes();
+    pl_bob_clip(s_planes, px, VIEW_Y - 4, 0, 0, VIEW_W, VIEW_Y, VIEW_Y + VIEW_H);
+    pl_bob_clip(s_planes, px, VIEW_Y + VIEW_H - 4, 0, 0, VIEW_W, VIEW_Y, VIEW_Y + VIEW_H);
+    for (row = 0; row < SCREEN_H; ++row) {
+        int inside = (row >= VIEW_Y && row < VIEW_Y + 4) ||
+                     (row >= VIEW_Y + VIEW_H - 4 && row < VIEW_Y + VIEW_H);
+        if ((s_planes[0][row * GROWB + colb] != 0) != inside) fails++;
+    }
     render_set_sprites(save_sprites, save_count);
     return fails;
 }
@@ -3560,11 +4520,71 @@ int render_anim_verify(void)
     u8 savec = s_sprite_count;
     int fails = 0, f, p, k;
 
-    /* Frame-selection helper: still -> STAND(0); moving -> WALK1/WALK2, and it
-     * alternates as the phase advances. */
-    if (bob_walk_frame(0, 100, 0) != 0) fails++;
-    if (bob_walk_frame(1, 0, 0) == 0) fails++;
-    if (bob_walk_frame(1, 0, 0) == bob_walk_frame(1, 4, 0)) fails++;
+    /* Frame selection: still -> STAND(0); mid-stride -> a WALK frame; and the
+     * two halves of a stride pick DIFFERENT walk frames, which is what stops
+     * the feet sliding (the frame follows the figure's own sub-tile progress
+     * now, not a global clock). */
+    {
+        Actor probe;
+        int i2;
+        int stand = 0, shift = 0, t;
+        for (i2 = 0; i2 < (int)sizeof(probe); ++i2) ((u8 *)&probe)[i2] = 0;
+        probe.tx = 4; probe.ty = 4;
+        probe.id = 0;
+        probe.ox = (s16)-((s16)TILE_SIZE << 8);        /* stride just begun  */
+        if (bob_walk_frame(&probe, 1) == 0) fails++;   /* moving: a walk frame */
+        /* At rest the figure MOSTLY stands but shifts its weight now and then
+         * - a floor of two dozen identical statues is what this replaced.  Run
+         * the animation clock over a full idle cycle and require both. */
+        for (t = 0; t < 300; ++t) {
+            u8 fr;
+            s_anim_tick = (u16)t;
+            fr = bob_walk_frame(&probe, 0);
+            if (fr == 0) stand++;
+            else shift++;
+        }
+        if (stand == 0 || shift == 0) fails++;
+        if (shift > stand / 4) fails++;                /* a shift, not a jig */
+        s_anim_tick = 0;
+        {
+            u8 early = bob_walk_frame(&probe, 1);
+            probe.ox = (s16)-16;                       /* stride nearly done */
+            if (bob_walk_frame(&probe, 1) == early) fails++;
+        }
+        /* A body on the floor STAYS on the floor, in the fallen pose - it used
+         * to be skipped entirely and vanish the frame it fell. */
+        probe.state = ST_DEAD;
+        if (bob_walk_frame(&probe, 0) != BOB_DOWN) fails++;
+        if (bob_walk_frame(&probe, 1) != BOB_DOWN) fails++;
+        probe.state = ST_IDLE;
+        /* Working the case LOOKS like working the case: each of the five verbs
+         * drives the two-frame working pose, and both frames are reached. */
+        probe.type = ACTOR_ROOKIE;
+        {
+            static const u8 k_verbs[5] = { CMD_SEARCH, CMD_PLANT_BUG,
+                                           CMD_PHOTO, CMD_INTERROGATE,
+                                           CMD_ARREST };
+            int v;
+            for (v = 0; v < 5; ++v) {
+                int w1 = 0, w2 = 0;
+                g_game.rookie.active_cmd = k_verbs[v];
+                for (t = 0; t < 64; ++t) {
+                    u8 fr;
+                    s_anim_tick = (u16)t;
+                    fr = bob_walk_frame(&probe, 0);
+                    if (fr == BOB_WORK1) w1++;
+                    else if (fr == BOB_WORK2) w2++;
+                    else fails++;               /* standing about mid-job */
+                }
+                if (w1 == 0 || w2 == 0) fails++;   /* a held pose, not a motion */
+            }
+            g_game.rookie.active_cmd = CMD_MOVE;   /* walking is not working */
+            s_anim_tick = 0;
+            if (bob_walk_frame(&probe, 0) >= BOB_WORK1) fails++;
+            g_game.rookie.active_cmd = CMD_NONE;
+        }
+        s_anim_tick = 0;
+    }
 
     render_init();
 
@@ -3601,7 +4621,10 @@ int render_anim_verify(void)
 
 int render_facing_verify(void)
 {
-    static u8 bank[2 + 12 * SPRITE_BYTES];
+    /* Sized from the constants, not from 12: this was a literal that matched
+     * SPRITE_DIRS * SPRITE_FRAMES when frames were 3, and silently became an
+     * overflow the moment the bank grew.  ASan caught it; nothing else did. */
+    static u8 bank[2 + SPRITE_DIRS * SPRITE_FRAMES * SPRITE_BYTES];
     const u8 *save = s_sprites;
     u8 savec = s_sprite_count;
     int fails = 0, s, p, k, idx, c = 0;
@@ -3616,7 +4639,7 @@ int render_facing_verify(void)
 
     render_init();
 
-    /* 1 type x 4 dirs x 3 frames; sprite s is a solid, fully-masked colour. */
+    /* 1 type x SPRITE_DIRS x SPRITE_FRAMES; each a solid, fully-masked colour. */
     bank[0] = 1; bank[1] = (u8)(SPRITE_DIRS * SPRITE_FRAMES);
     for (s = 0; s < SPRITE_DIRS * SPRITE_FRAMES; ++s) {
         u8 *sp = bank + 2 + s * SPRITE_BYTES;
@@ -3674,7 +4697,7 @@ int render_portrait_verify(void)
     bank[2] = 0;
     render_set_portraits(bank, 1);
     clear_game_planes();
-    pl_portrait(8, 0, 0);          /* byte-aligned so bits read back cleanly */
+    pl_portrait_at(s_planes, 8, 0, 0);   /* byte-aligned: bits read back clean */
     for (p = 0; p < BPLANES; ++p) {
         if (s_planes[p][1] & 0x80) c0 |= 1 << p;   /* x=8: portrait (0,0)    */
         if (s_planes[p][1] & 0x40) c1 |= 1 << p;   /* x=9: portrait (1,0)    */
@@ -3730,17 +4753,21 @@ int render_cone_verify(void)
 
     render_init();
 
-    /* tint_tile: a checkerboard of the colour (row 0 mask 0xAA sets col 0). */
+    /* tint_tile: a 12.5% stipple, not a 50% checkerboard - every other ROW,
+     * two dots per byte, phased so the dots never line up into stripes.  The
+     * tile art has to stay legible under a guard's cone. */
     clear_game_planes();
     tint_tile(32, 48, 12);
     {
-        int c0 = 0, c1 = 0, off = 48 * GROWB + (32 >> 3);
+        int dot = 0, gap = 0, oddrow = 0, off = 48 * GROWB + (32 >> 3);
         for (p = 0; p < BPLANES; ++p) {
-            if (s_planes[p][off] & 0x80) c0 |= 1 << p;
-            if (s_planes[p][off] & 0x40) c1 |= 1 << p;
+            if (s_planes[p][off] & 0x10) dot |= 1 << p;      /* a stipple dot */
+            if (s_planes[p][off] & 0x80) gap |= 1 << p;      /* between dots  */
+            if (s_planes[p][49 * GROWB + (32 >> 3)]) oddrow = 1;
         }
-        if (c0 != 12) fails++;      /* col 0 tinted */
-        if (c1 != 0) fails++;       /* col 1 left alone (checkerboard) */
+        if (dot != 12) fails++;     /* the dot carries the cone colour        */
+        if (gap != 0) fails++;      /* and the art shows through beside it    */
+        if (oddrow) fails++;        /* odd rows are left entirely alone       */
     }
 
     /* Cone: 16x16 lit floor, a guard facing E in view; the tinted tiles must be
@@ -3765,7 +4792,8 @@ int render_cone_verify(void)
             int tx = g_game.cam_tx + x, ty = g_game.cam_ty + y;
             int px = VIEW_X + x * TILE_SIZE, py = VIEW_Y + y * TILE_SIZE;
             int off = py * GROWB + (px >> 3), c = 0;
-            for (p = 0; p < BPLANES; ++p) if (s_planes[p][off] & 0x80) c |= 1 << p;
+            /* row 0 of a tile carries the 0x11 phase: bit 0x10 is a dot. */
+            for (p = 0; p < BPLANES; ++p) if (s_planes[p][off] & 0x10) c |= 1 << p;
             if (c) tinted++;
             if (!(tx == 8 && ty == 8) && actor_can_see(g, tx, ty)) expected++;
         }
@@ -4206,25 +5234,19 @@ int render_teletype_verify(void)
     render_static_screen(SCREEN_INTRO);
     for (f = 0; f < 59; ++f) render_static_screen(SCREEN_INTRO);
 
-    /* After ~60 frames the first line is typing (its row band has ink; the
-     * header lines type in colour 15, so probe plane 0). */
+    /* Probe the new message area, excluding the margin and the picture.
+     * The last line must arrive later, never appear with the first. */
     lit = 0;
-    for (k = 44 * ROWB; k < 53 * ROWB; ++k)
-        if (s_splanes[0][k]) { lit = 1; break; }
-    if (!lit) fails++;
-    /* ...but the stamp has not landed yet (its band is still dark). */
-    lit = 0;
-    for (k = 197 * ROWB; k < 219 * ROWB; ++k)
-        if (s_splanes[0][k] | s_splanes[1][k]) { lit = 1; break; }
-    if (lit) fails++;
-
-    /* Type everything out (+ the slam delay): the stamp must be there. */
+    for (k = 24; k < 288; ++k)
+        if (spl_getpixel(k, 108) == 26) lit++;
+    if (!lit || !render_intro_typing()) fails++;
+    for (k = 24; k < 248; ++k)
+        if (spl_getpixel(k, 218)) fails++;
     for (f = 0; f < 460; ++f) render_static_screen(SCREEN_INTRO);
     lit = 0;
-    for (k = 197 * ROWB; k < 219 * ROWB; ++k)
-        if (s_splanes[0][k] | s_splanes[1][k]) { lit = 1; break; }
-    if (!lit) fails++;
-
+    for (k = 24; k < 248; ++k)
+        if (spl_getpixel(k, 218) == 31) lit++;
+    if (!lit || render_intro_typing()) fails++;
     render_begin_frame();
     return fails;
 }
@@ -4307,6 +5329,119 @@ int render_text_verify(void)
     return fails;
 }
 
+int render_dither_verify(void)
+{
+    /* The byte-wise dither must be pixel-identical to the per-pixel reference
+     * for word-aligned and odd-offset rects, single columns, solid (ca==cb)
+     * fills and edge-clipped rects, over a non-trivial background so the edge
+     * masks are exercised - the whole reason render_dither could be made this
+     * much cheaper without touching a pixel of the output. */
+    static const struct { int x, y, w, h; u8 ca, cb; } cases[] = {
+        {   0,   0, SCREEN_W, SCREEN_H, 1,  0 },  /* the full-screen menu wash */
+        {   4,  19, SCREEN_W - 8, 14, 1,  2 },    /* the odd-x list zebra row  */
+        { 230,   3, 84, 7, 9, 10 },               /* the small stamped flash   */
+        {   7,   5, 1, 20, 15, 3 },               /* single-column rect        */
+        {  13,  11, 19, 9, 5,  5 },               /* ca == cb -> a solid fill  */
+        {  -6,  -4, 40, 40, 12, 3 },              /* clipped top-left          */
+        { 300, 240, 40, 40, 7,  1 }               /* clipped bottom-right      */
+    };
+    int fails = 0, n = (int)(sizeof(cases) / sizeof(cases[0])), k, xx, yy;
+
+    render_init();
+    for (k = 0; k < n; ++k) {
+        int x = cases[k].x, y = cases[k].y, w = cases[k].w, h = cases[k].h;
+        u8 ca = cases[k].ca, cb = cases[k].cb;
+        int cx = x, cy = y, cw = w, ch = h;
+        clear_game_planes();
+        memset(s_bg_planes[0], 0, (size_t)BPL_SIZE * BPLANES);
+        pl_rect(s_planes,    0, 0, SCREEN_W, SCREEN_H, 6);  /* a background  */
+        pl_rect(s_bg_planes, 0, 0, SCREEN_W, SCREEN_H, 6);  /* both preserve */
+
+        render_dither(x, y, w, h, ca, cb);        /* fast path -> s_planes */
+
+        /* Per-pixel oracle into s_bg_planes, applying render_dither's own clip
+         * so the surviving region's checkerboard phase matches exactly. */
+        if (cx < 0) { cw += cx; cx = 0; }
+        if (cy < 0) { ch += cy; cy = 0; }
+        if (cx + cw > SCREEN_W) cw = SCREEN_W - cx;
+        if (cy + ch > SCREEN_H) ch = SCREEN_H - cy;
+        for (yy = 0; yy < ch; ++yy)
+            for (xx = 0; xx < cw; ++xx)
+                pl_pset(s_bg_planes, cx + xx, cy + yy,
+                        (u8)(((cx + xx + cy + yy) & 1) ? ca : cb));
+
+        if (memcmp(s_planes[0], s_bg_planes[0],
+                   (size_t)BPL_SIZE * BPLANES) != 0) fails++;
+    }
+    return fails;
+}
+
+int render_rect_verify(void)
+{
+    /* The blitter rect path must land pixel-identical to the CPU one.  A
+     * third plane set is used as the oracle: pl_rect only takes the blitter
+     * path for the live game buffers, so any other buffer exercises the CPU
+     * code automatically - no test-only flag needed. */
+    static u8 oracle_buf[BPL_SIZE * BPLANES];
+    static u8 *oracle[BPLANES];
+    static const struct { int x, w; } cases[] = {
+        {   0, 320 }, {   0,  64 }, {   1,  63 }, {   3,  35 },
+        {   8,  48 }, {  15,  33 }, {  16,  32 }, {  17,  47 },
+        {  31,  34 }, { 100,  33 }, { 285,  35 }, {   2, 316 }
+    };
+    int fails = 0, n = (int)(sizeof(cases) / sizeof(cases[0])), k, p, col;
+    render_init();
+    for (p = 0; p < BPLANES; ++p) oracle[p] = oracle_buf + p * ROWB;
+    for (k = 0; k < n; ++k) {
+        for (col = 0; col < 3; ++col) {
+            static const u8 cols[3] = { 0, 9, 15 };
+            int y = 5 + col * 7, h = 9;
+            /* Same non-trivial ground under both, so a wrong edge mask shows */
+            clear_game_planes();
+            memset(oracle_buf, 0, sizeof oracle_buf);
+            pl_rect(s_planes, 0, 0, SCREEN_W, SCREEN_H, 6);
+            pl_rect(oracle,   0, 0, SCREEN_W, SCREEN_H, 6);
+            pl_rect(s_planes, cases[k].x, y, cases[k].w, h, cols[col]);
+            pl_rect(oracle,   cases[k].x, y, cases[k].w, h, cols[col]);
+            for (p = 0; p < BPLANES; ++p) {
+                int row;
+                for (row = 0; row < SCREEN_H; ++row) {
+                    if (memcmp(s_planes[p] + row * GROWB,
+                               oracle[p] + row * GROWB, ROWB) != 0) {
+                        fails++;
+                        row = SCREEN_H;      /* one failure per case is plenty */
+                    }
+                }
+            }
+        }
+    }
+    return fails;
+}
+
+int render_campaign_fast_verify(void)
+{
+    /* The selection fast path must land pixel-identical to a full repaint:
+     * paint the page at selection B (the oracle), then at selection A, then
+     * fast-update A->B and compare every byte of every plane. */
+    static u8 oracle[BPL_SIZE * BPLANES];
+    int fails = 0;
+    render_init();
+    campaign_reset();
+    g_campaign.unlocked = 5;
+    g_campaign.results[0] = RESULT_SUCCESS;       /* a stamped verdict row  */
+    g_campaign.results[2] = RESULT_FAIL;          /* on both parities       */
+    g_campaign.selected = 3;
+    render_campaign();
+    memcpy(oracle, s_planes[0], sizeof oracle);
+    g_campaign.selected = 1;
+    render_campaign();
+    g_campaign.selected = 3;
+    render_campaign_select((u16)((1u << 1) | (1u << 3)));
+    if (memcmp(oracle, s_planes[0], sizeof oracle) != 0) fails++;
+    campaign_reset();
+    return fails;
+}
+
 int render_objectives_verify(void)
 {
     int fails = 0, y0 = ZM4_Y + 10;
@@ -4331,7 +5466,7 @@ int render_objectives_verify(void)
     if (probe_px(ZM4_X + 9, y0 + 3)     != 15) fails++;  /* row0 tick highlight   */
     if (probe_px(ZM4_X + 6, y0 + 8)     != 12) fails++;  /* row1 = failed (hidden */
                                                          /* obj was skipped)      */
-    if (probe_px(ZM4_X + 6, y0 + 16)    != 3)  fails++;  /* row2 pending box       */
+    if (probe_px(ZM4_X + 6, y0 + 16)    != 4)  fails++;  /* row2 pending box       */
     if (probe_px(ZM4_X + 6, y0 + 24)    != 0)  fails++;  /* no 4th row drawn       */
 
     return fails;
@@ -4351,6 +5486,11 @@ int render_objectives_verify(void)
 #include <hardware/intbits.h>
 #include <proto/exec.h>
 #include <proto/graphics.h>
+
+static void picture_copy(const u8 *src, u8 *dst, int n)
+{
+    CopyMemQuick((APTR)src, (APTR)dst, (ULONG)n);
+}
 
 /* $DFF000 register block (vbcc has no SAS/C 'far' keyword). */
 #define custom (*(volatile struct Custom *)0xDFF000)
@@ -4386,8 +5526,22 @@ static volatile ULONG s_vbl_ticks;
 static struct Interrupt s_vbl_is;
 static u8 s_vbl_installed;
 
+/* Mouse/joystick button PRESS edges, latched at interrupt time (bit 0 =
+ * port 1, bit 1 = port 2) and consumed by input_sample.  The main loop
+ * samples the button LEVEL once per frame - but a menu repaint, a static
+ * compose or a floppy load can hold one frame for a second or more, and a
+ * normal ~100 ms click released inside that window simply vanished: the
+ * field report's "I click and nothing happens".  The VERTB server sees
+ * every vblank no matter what the main loop is doing, so a press can no
+ * longer fall between samples.  (CIA-A PRA is active low.) */
+volatile UBYTE g_vbl_btn_edges;
+static UBYTE s_vbl_btn_prev;
+
 static LONG vbl_server(void)
 {
+    UBYTE now = (UBYTE)(~(*(volatile UBYTE *)0xBFE001) & 0xC0);
+    g_vbl_btn_edges |= (UBYTE)((UBYTE)(now & (UBYTE)~s_vbl_btn_prev) >> 6);
+    s_vbl_btn_prev = now;
     s_vbl_ticks++;
     return 0;                          /* moveq #0 sets Z: continue the chain */
 }
@@ -4395,6 +5549,18 @@ static LONG vbl_server(void)
 u32 render_vblanks(void)
 {
     return (u32)s_vbl_ticks;
+}
+
+/* The selection fast path draws into the buffer being DISPLAYED: two rows of
+ * CPU text are a couple of milliseconds, invisible as tearing, and the page
+ * needs no flip, no restore and no full repaint for a cursor move. */
+static void render_aim_front(int on)
+{
+    int p;
+    UBYTE *base;
+    if (s_front == NULL) return;
+    base = on ? s_front : s_back;
+    for (p = 0; p < BPLANES; ++p) s_planes[p] = base + p * ROWB;
 }
 
 /* --- the hardware-sprite mouse pointer ------------------------------------ *
@@ -4499,14 +5665,14 @@ void render_pointer_update(int x, int y)
 
 /* Feed all eight sprite pointers into a copper list (sprite 0 live, 1-7
  * parked); called by both list builders. */
-static UWORD *cop_write_sprptrs(UWORD *c)
+static UWORD *cop_write_sprptrs(UWORD *c, int show)
 {
     int i;
     ULONG live = (ULONG)(s_sprptr != NULL ? (void *)s_sprptr
                                           : (void *)s_sprnull);
     ULONG park = (ULONG)s_sprnull;
     for (i = 0; i < 8; ++i) {
-        ULONG a = (i == 0) ? live : park;
+        ULONG a = (i == 0 && show) ? live : park;
         *c++ = (UWORD)(0x120 + i * 4); *c++ = (UWORD)(a >> 16);
         *c++ = (UWORD)(0x122 + i * 4); *c++ = (UWORD)(a & 0xFFFF);
     }
@@ -4550,6 +5716,9 @@ static u8 s_blit_pending;
 static void blit_sync(void)
 {
     if (s_blit_pending) {
+#ifdef BW_DIAG
+        render_diag_mark(0x64);
+#endif
         WaitBlit();
         s_blit_pending = 0;
     }
@@ -4558,6 +5727,9 @@ static void blit_sync(void)
 static void blt_copy(u8 *dst, const u8 *src, int words, int lines,
                      int dmod, int smod)
 {
+#ifdef BW_DIAG
+    render_diag_mark(0x60);
+#endif
     WaitBlit();
     custom.bltcon0 = 0x09F0;            /* USEA|USED, minterm D = A         */
     custom.bltcon1 = 0x0000;
@@ -4573,6 +5745,9 @@ static void blt_copy(u8 *dst, const u8 *src, int words, int lines,
 
 static void blt_fill(u8 *dst, u16 value, int words, int lines, int dmod)
 {
+#ifdef BW_DIAG
+    render_diag_mark(0x62);
+#endif
     WaitBlit();
     custom.bltcon0 = 0x01F0;           /* USED only, minterm D = A (BLTADAT) */
     custom.bltcon1 = 0x0000;
@@ -4580,6 +5755,28 @@ static void blt_fill(u8 *dst, u16 value, int words, int lines, int dmod)
     custom.bltafwm = 0xFFFF;
     custom.bltalwm = 0xFFFF;
     custom.bltdmod = (WORD)dmod;
+    custom.bltdpt  = (APTR)dst;
+    custom.bltsize = (UWORD)(((UWORD)lines << 6) | ((UWORD)words & 0x3F));
+    s_blit_pending = 1;
+}
+
+static void blt_fill_masked(u8 *dst, u16 value, int words, int lines,
+                            int dmod, u16 fwm, u16 lwm)
+{
+    WaitBlit();
+    /* A is the EDGE MASK: BLTADAT is all-ones and BLTAFWM/BLTALWM carve the
+     * first and last word of each line, so interior words see 0xFFFF.  B is
+     * the fill pattern, C and D are the destination.  Minterm $CA is
+     * (A&B)|(~A&C): inside the mask take the fill, outside keep the screen. */
+    custom.bltcon0 = (UWORD)(0x0200 | 0x0100 | 0xCA);   /* USEC|USED, $CA   */
+    custom.bltcon1 = 0x0000;
+    custom.bltadat = 0xFFFF;
+    custom.bltbdat = value;
+    custom.bltafwm = fwm;
+    custom.bltalwm = lwm;
+    custom.bltcmod = (WORD)dmod;
+    custom.bltdmod = (WORD)dmod;
+    custom.bltcpt  = (APTR)dst;
     custom.bltdpt  = (APTR)dst;
     custom.bltsize = (UWORD)(((UWORD)lines << 6) | ((UWORD)words & 0x3F));
     s_blit_pending = 1;
@@ -4618,7 +5815,7 @@ static void cop_build(UWORD *cl)
     MV(0x1A2, 0x0112);                  /* dark rim   */
     MV(0x1A4, 0x0EEF);                  /* cold white */
     MV(0x1A6, 0x0C22);                  /* red streak */
-    c = cop_write_sprptrs(c);
+    c = cop_write_sprptrs(c, 1);
     s_cop_band = (int)(c - cl);         /* scanline band slots (see end_frame) */
     cop_write_bands(c, GAME_BANDS_MAX, NULL, 0, 16);
     c += GAME_BANDS_MAX * 4;
@@ -4664,7 +5861,9 @@ static void static_cop_build(void)
     }
     s_scop_col = (int)(c - s_static_cop);
     for (i = 0; i < 32; ++i) MV(0x180 + i * 2, s_pal32[i]);
-    c = cop_write_sprptrs(c);           /* pointer stays live on static pages */
+    /* Static pages accept a click anywhere. Hardware sprite 0 shares
+     * the picture's colours 17-19, and used to cover the text at centre. */
+    c = cop_write_sprptrs(c, 0);
     s_scop_band = (int)(c - s_static_cop);  /* gradient bands (static_band_load) */
     cop_write_bands(c, STATIC_BANDS_MAX, NULL, 0, 16);
     c += STATIC_BANDS_MAX * 4;
@@ -4703,20 +5902,38 @@ void render_static_screen(StaticScreen which)
     if (s_static_chip == NULL || s_static_cop == NULL) return;
     for (p = 0; p < SPLANES; ++p) s_splanes[p] = s_static_chip + p * BPL_SIZE;
     if (!s_static_active || s_static_shown != which) {
-        /* Black the palette out BEFORE the repaint: the screen is single-
-         * buffered and a full compose is honest seconds of 7 MHz CPU, so
-         * the viewer used to watch the old picture get wiped and the new
-         * one paint in.  Behind a black palette it reads as a deliberate
-         * cut; the fade-in below then brings the finished screen up. */
+        /* Both gameplay buffers are idle while a static picture owns
+         * the display. Compose the next cut in those 80 KiB, leaving the
+         * background cache and the picture on the CRT intact. Only the
+         * final chip-to-chip transfer needs a dark palette. */
+        int staged = s_static_active && s_chipmem != NULL;
+        if (staged) {
+            blit_sync();
+            s_restored = 0;
+            for (p = 0; p < SPLANES; ++p)
+                s_splanes[p] = s_chipmem + p * BPL_SIZE;
+        }
+        static_compose(which);
         s_fade = 0;
-        static_fade_apply(0);
-        static_compose(which);          /* portable 32-colour paint */
+        if (staged) {
+            static_fade_apply(0);
+            WaitTOF();
+            for (p = 0; p < SPLANES; ++p) {
+                s_splanes[p] = s_static_chip + p * BPL_SIZE;
+                blt_copy(s_splanes[p], s_chipmem + p * BPL_SIZE,
+                         ROWB / 2, SCREEN_H, 0, 0);
+            }
+            blit_sync();
+        }
         static_cop_build();
         static_fade_apply(0);           /* the rebuild wrote full colours */
         s_sframe = 0; s_spark_prev = -1;
         s_static_shown = which;
         s_static_active = 1;
     }
+#ifdef BW_DIAG
+    render_diag_mark(0x21);
+#endif
     WaitTOF();                          /* pace at 50 Hz FIRST, so the      */
     /* Re-point the copper at OUR static list EVERY frame.  While the OS is
      * still multitasking behind us, its VBlank server reloads GfxBase->copinit
@@ -4844,6 +6061,58 @@ static UWORD beam_line(void)
     return (UWORD)((v >> 8) & 0x1FF);
 }
 
+#ifdef BW_DIAG
+/* Diagnostic overlay (instrumented builds only): byte-wide bit blocks poked
+ * by plain CPU writes - no blitter, no waits - into BOTH game buffers AND the
+ * static-screen buffer, so every screen shows them.  Rows 248..255:
+ *   bytes  0..7  = phase marker      bytes  9..24 = frame counter (16 bits)
+ *   bytes 26..33 = last rawkey code  bytes 35..39 = intent bits C/X/v/^/<>
+ * The last marker visible on a frozen screen names the wedged phase; a rawkey
+ * trace that changes with hands off the keyboard is a resync storm. */
+static void diag_put(int byte0, u32 bits, int nbits)
+{
+    int b, p, row, blk;
+    UBYTE *bufs[2];
+    bufs[0] = s_front; bufs[1] = s_back;
+    for (b = 0; b < 2; ++b) {
+        if (bufs[b] == NULL) continue;
+        for (row = 248; row < 256; ++row)
+            for (p = 0; p < BPLANES; ++p) {
+                UBYTE *dst = bufs[b] + row * GROWB + p * ROWB;
+                for (blk = 0; blk < nbits; ++blk)
+                    dst[byte0 + blk] =
+                        (UBYTE)(((bits >> (nbits - 1 - blk)) & 1) ? 0xFF : 0x00);
+            }
+    }
+    if (s_static_chip != NULL) {           /* 5-plane, plane-major layout */
+        for (p = 0; p < SPLANES; ++p)
+            for (row = 248; row < 256; ++row) {
+                UBYTE *dst = s_static_chip + p * BPL_SIZE + row * ROWB;
+                for (blk = 0; blk < nbits; ++blk)
+                    dst[byte0 + blk] =
+                        (UBYTE)(((bits >> (nbits - 1 - blk)) & 1) ? 0xFF : 0x00);
+            }
+    }
+    /* Force colour 31 bright in the static copper so the strip stays readable
+     * through the compose blackouts (static_fade_apply(0) blacks the palette
+     * while a screen composes - exactly the windows we need to see into). */
+    if (s_static_cop != NULL)
+        s_static_cop[s_scop_col + 31 * 2 + 1] = 0x0FFF;
+}
+static u8 s_diag_kb, s_diag_intent;    /* latched: re-stamped every frame so
+                                        * a compose's buffer clear cannot erase
+                                        * the last event before a freeze */
+void render_diag_mark(u8 marker)   { diag_put(0,  marker,  8); }
+void render_diag_count(u16 counter)
+{
+    diag_put(9, counter, 16);
+    diag_put(26, s_diag_kb, 8);        /* keep the last kb/intent visible */
+    diag_put(35, s_diag_intent, 5);
+}
+void render_diag_kb(u8 code)       { s_diag_kb = code;     diag_put(26, code, 8); }
+void render_diag_intent(u8 bits)   { s_diag_intent = bits; diag_put(35, bits, 5); }
+#endif /* BW_DIAG */
+
 void render_end_frame(void)
 {
     UBYTE *t;
@@ -4856,6 +6125,9 @@ void render_end_frame(void)
      * Pointers, faded colours and scanline bands all land in the spare list,
      * then one cop1lc write makes it the next frame's program. */
     cl = s_cop[s_cop_on ^ 1];
+#ifdef BW_DIAG
+    render_diag_mark(0x41);
+#endif
     for (i = 0; i < 16; ++i)            /* screen-transition fade, per frame */
         cl[s_cop_col + i * 2 + 1] = fade_rgb(s_pal[i], s_game_fade);
     cop_write_bands(cl + s_cop_band, GAME_BANDS_MAX,
@@ -4866,10 +6138,19 @@ void render_end_frame(void)
      * frame.  A heavy frame on a real 7 MHz machine routinely arrives here
      * just as the blank begins (emulators render too fast to ever hit it),
      * so hold the write while the beam is inside the wrap window. */
+#ifdef BW_DIAG
+    render_diag_mark(0x42);
+#endif
     while (beam_line() >= 310 || beam_line() < 1) {}
     custom.cop1lc = (ULONG)cl;          /* the vblank strobe reads this      */
     s_cop_on ^= 1;
+#ifdef BW_DIAG
+    render_diag_mark(0x43);
+#endif
     WaitTOF();                          /* new list + buffer latch here      */
+#ifdef BW_DIAG
+    render_diag_mark(0x44);
+#endif
     t = s_front; s_front = s_back; s_back = t;
     for (p = 0; p < BPLANES; ++p) s_planes[p] = s_back + p * ROWB;
     /* The old front buffer just went off-screen: kick its chrome restore NOW
@@ -4888,6 +6169,9 @@ void render_end_frame(void)
 void render_idle_frame(void)
 {
     if (s_cop[0] == NULL) return;
+#ifdef BW_DIAG
+    render_diag_mark(0x20);
+#endif
     WaitTOF();
     custom.cop1lc = (ULONG)s_cop[s_cop_on];
 }

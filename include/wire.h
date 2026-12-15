@@ -123,13 +123,14 @@ void wire_step(void);
  * a channel was armed - FALSE tells commands.c to use the legacy capture path.
  */
 int wire_channel_arm_room(u8 room, u8 chain);
+int wire_can_plant(u8 room);
 
 /* --- Player controls (van console) ----------------------------------------- */
 
 void wire_select_channel(u8 idx);   /* keys 1..4                               */
 void wire_toggle_rec(void);         /* SPACE                                   */
 void wire_mark(void);               /* M: flag the current line for the case   */
-void wire_toggle_power(u8 idx);     /* P: take a channel dark / hot (sweep-safe)*/
+void wire_toggle_power(u8 idx);     /* D: take a channel dark / hot (sweep-safe)*/
 
 /* --- Bug sweep (Director's Cut doc 05, the RF-sweep beat) ------------------- *
  * A sweep team checks a room for bugs.  Any channel carrying in that room when
@@ -146,6 +147,9 @@ u8  wire_channel_count(void);
 const WireChannel *wire_channel(u8 idx);
 u8  wire_monitored(void);           /* monitored channel index                 */
 int wire_recording(void);
+u8 wire_traffic(void);   /* live channels carrying speech, bit 0 = CH1 */
+u8 wire_swept(void);     /* channel at risk, ID_NONE if no match */
+u16 wire_goal(const WireLine *ln);  /* ticks for an admissible fragment */
 
 /*
  * wire_body_signal - the live relay strength (0..255) of a body-wire channel,
@@ -169,6 +173,8 @@ const WireLine *wire_active_line(void);
  */
 WireLine *wire_line(u8 idx);
 u8 wire_line_count(void);
+/* Earliest unfinished mandatory intercept, including an unpowered channel. */
+const WireLine *wire_next_required(void);
 
 /*
  * wire_line_display - build the display text for a line: typewriter reveal by

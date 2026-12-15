@@ -47,6 +47,7 @@ the correct pool (chip vs. slow RAM) by tag.
 | `'ACTR'` | actor placements (§6) | slow |
 | `'ROUT'` | patrol routes (§7) | slow |
 | `'EVID'` | evidence records (§8) | slow |
+| `'NOTE'` | leads and objective captions (§8) | slow |
 | `'OBJV'` | objectives (§9) | slow |
 | `'EVNT'` | mission events (§10) | slow |
 | `'ROOM'` | room table (§11) | slow |
@@ -139,6 +140,8 @@ Each tile is 128 bytes: **16 rows × 4 bitplanes × 2 bytes/row**,
 row-interleaved (row0.plane0, row0.plane1, … row0.plane3, row1.plane0, …) to
 match the renderer's interleaved screen layout — one tile draw is a single
 64-line blit. Index 0 is reserved as the void/unseen tile.
+The V16 banks contain 65 tiles. F draws cover and L draws a walkable floor
+marking. Slots 44-48, 50-54 and 64 store muted tiles for explored rooms.
 
 ---
 
@@ -201,6 +204,17 @@ kills him (`FAIL_ESCORT_LOST`).
 `collected = 0` (hidden). A `locked` item (e.g. a bug recording) is shipped
 hidden and unlocked by an event (`ACT_UNLOCK_EVIDENCE`).
 
+V16 uses three formerly reserved bytes within each 32-byte record. Byte 14
+is 1 when the source has a physical position. Bytes 15 and 16 are its tile
+coordinates. A zero flag keeps the room lookup for older missions. The compiler
+requires unique anchors on E tiles in the declared room.
+
+The optional NOTE chunk has two 34-byte ASCII leads followed by one 17-byte
+ASCII caption per objective, in OBJV order. Fields have a terminating zero
+and zero padding. The source keys are INTEL_1 and INTEL_2. Each objective
+can end with a quoted caption. The engine falls back to verb names when the
+chunk is absent.
+
 An **`EV_REEL`** item is a physical object that cannot be photographed - it must
 be **carried out** (doc 05, M09): SEARCH on it hoists it (`RKF_CARRYING` - the
 agent is then half-speed and cannot hide), and its `COLLECT` completes only when
@@ -236,8 +250,9 @@ fired:1`. `when` is seconds (`TRG_AT_TIME`), an alarm threshold
 (`TRG_ON_ALARM`), or an `ObjectiveType` (`TRG_ON_OBJECTIVE`).  `action` is an
 `ActionType`: `RADIO_LINE` (`arg_a` = dialogue id), `CORRUPT_ARRIVE`,
 `UNLOCK_EVIDENCE` (`arg_a` = evidence id), `RAISE_ALARM` (`arg_a` = amount), or
-`SWEEP` (`arg_a` = room id, `arg_b` = seconds) — a bug sweep that burns any wire
-channel still carrying in that room when it ends, unless the player takes it dark
+`SWEEP` (`arg_a` = room id, `arg_b` = seconds) — a bug sweep. Sweeps of at least eight seconds
+allow four seconds to power down. Any hot channel observed in the room
+after that grace period burns when the sweep resolves
 (`src/wire.c`, authored as `- at Ns: sweep <room> <secs>`).
 
 ---
@@ -268,7 +283,7 @@ Referenced by `MissionEvent.arg_a` when `action == ACT_RADIO_LINE`.
 | 2 | … | `count` entries, each `{len:1, chars:len}` (ASCII, no NUL) |
 
 The loader copies these into a string pool and hands the pointer to `bw_log()`
-when the event fires. Lines are clipped to 63 bytes by the compiler.
+when the event fires. The compiler rejects radio lines longer than 63 bytes.
 
 ---
 
@@ -362,33 +377,17 @@ in `include/audio.h`. PCM is signed 8-bit, even-length (Paula requirement).
 Each PCM sample begins with a zero word so ptplayer's one-shot replay idles
 silently after playback instead of looping the first word (the "beep").
 
-**Shared, not embedded.** Payloads identical for every mission live at the disk
-root and load **once**, never inside a BWAD: the SFX bank (`sfx.bank`, 33 KB),
-the actor sprite bank (`actors.bwsprites`, 17 KB), the portrait bank
-(`portraits.bwport`, 11 KB), the HUD icon bank (`icons.bank`, 8x8 chunky
-glyphs - clock/tape/heat/eye/folder - that lead the status strip's readouts;
-`tools/genicons.py`, `render_set_icons`) and the in-mission music bed
-(`bw_tension_01.mod`, bound in `frontend_assets_ensure`; a BWAD carrying its
-own `MOD ` chunk still overrides).  The menu bed (`bw_menu_01.mod`) also lives
-at the root and binds at boot via `frontend_audio_load`.  Both songs come from
-`tools/genmod.py` (`--song tension|menu`), which can render a listenable WAV
-preview of either (`--wav`). Embedding them duplicated ~53 KB into
-all ten BWADs (~530 KB) — that alone filled the 880 KB disk (no room for hero
-art) and made every floppy load haul 53 KB it already had. Dropping the embed
-shrinks each BWAD from ~70 KB to ~17 KB (much faster loads), frees the disk for
-baked backdrops, and saves chip RAM (one shared copy, not ten). `sfx.bank`
-binds via the frontend; `actors.bwsprites` / `portraits.bwport` bind in
-`mission_load` (`frontend_assets_ensure`). A BWAD that carried its own `SFX `,
-`SPGR` or `PORT` chunk would still override the shared bank.
+**Shared banks.** The disk root contains the shared effects, actors,
+portraits, icons and two ProTracker songs. The sprite bank has 34,562 bytes
+including a two-byte header. Each of nine actor types has four facings
+and six poses per facing. A pose occupies 160 bytes including the mask.
+The 11 portraits occupy 11,266 bytes and the six icons occupy 386 bytes.
+The loader checks the byte counts before exposing a shared bank to the
+renderer. Individual missions may still supply embedded overrides.
 
----
+## 14b. BWIM artwork
 
-## 14b. `.bwimg` — hero-art screen bitmap (`tools/genimage.py`)
-
-Hand-drawn full-screen art, baked from a PNG/PPM into the native
-5-bitplane (up to 32-colour) planar format the static screens display —
-the "real painted art on the real chipset" path, versus the procedural
-generators. Big-endian throughout:
+The static display uses five bitplanes. All multibyte words are big-endian.
 
 | off | field       | type     | notes                                        |
 |-----|-------------|----------|----------------------------------------------|
@@ -401,31 +400,23 @@ generators. Big-endian throughout:
 | 12  | palette[32] | u16      | `$0RGB` (12-bit Amiga colour) each           |
 | 76  | planes      | —        | **plane-major**: plane 0's whole bitmap, then plane 1's, … each `ceil(w/16)*2*h` bytes, rows top-down, MSB first |
 
-The body is **plane-major** (all of plane 0, then all of plane 1, …), which
-is exactly the engine's static-screen buffer layout (`s_static_chip`: plane
-`p` at `p*BPL_SIZE`). So a full-screen picture loads with one flat copy per
-plane — no bitplane de-interleave on the 68000 — and its palette drops
-straight into the copper (`render_set_splash` → `static_load_image`, then
-`SCREEN_SPLASH`). A 320×256 5-plane image is `76 + 5*10240 = 51276` bytes.
+A 320×256 bank occupies 51,276 bytes. Each plane is 10,240 bytes with
+40 bytes per row. In V17, the masters in `data/art` are indexed PNG files.
+`tools/packart.py` checks the 12-bit palette and the reserved text colours,
+then packs them without reordering the registers.
 
-Producer quantises to the 32 most-frequent colours (exact when the source
-already uses <= 32, i.e. real pixel art) and maps the rest to the nearest
-kept colour. `genimage.py --selftest` round-trips the format; `--decode
-out.ppm` dumps a blob back to an image for inspection. `tools/gensplash.py`
-paints the boot splash and bakes it through this pipeline to
-`build/splash.bwimg`, shown by `SCREEN_SPLASH` before the teletype.
+| Bank | Main picture, first row 0 | Second picture and first row |
+|---|---|---|
+| splash | Title, 214 rows | None |
+| brief | Mission order, 84 rows | Street, row 84, height 124 |
+| ending | Dawn, 74 rows | Recorder, row 74, height 84 |
+| defeat | Night van, 114 rows | Disk, row 114, height 106 |
 
-**Backdrop + live text.** A dynamic screen (the briefing) can bake only its
-BACKDROP and composite live text over it - the Speedball-2 / Cannon-Fodder
-pattern. `tools/genbrief.py` (the briefing folder) and `tools/genending.py` (dawn over
-the city, the epilogue) paint in INDEX space locked to the engine's own
-32-colour `s_pal32` (so the image palette *is* the engine palette), bake to
-`build/brief.bwimg` / `build/ending.bwimg`, and the engine draws the live text
-over each (renderer.c `brief_overlay` / `ending_overlay`) in matching `s_pal32`
-indices. `render_set_static_image(which, blob)` binds a backdrop to a static
-screen; a missing file falls back to the procedural paint. (Screens whose look
-depends on a per-scanline copper gradient exceeding 32 colours - the title -
-stay procedural; a single 32-colour image can't hold them.)
+The second picture uses a separate palette. Its marker `BW17` and 32
+big-endian words occupy the final 68 bytes of the last plane, outside
+both visible regions. `static_picture` copies only the requested rows.
+Without the marker, the renderer uses the main scene or a procedural fallback.
+`tools/genimage.py` remains available for standalone single-picture files.
 
 ---
 

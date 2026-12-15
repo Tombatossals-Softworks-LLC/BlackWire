@@ -113,6 +113,6 @@ void escort_step(void)
     d = (rk->tx > e->tx ? rk->tx - e->tx : e->tx - rk->tx) +
         (rk->ty > e->ty ? rk->ty - e->ty : e->ty - rk->ty);
     if (d > 1) {
-        actor_step_toward(e, rk->tx, rk->ty);
+        actor_walk_toward(e, rk->tx, rk->ty);
     }
 }

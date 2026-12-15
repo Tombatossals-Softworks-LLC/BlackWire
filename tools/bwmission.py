@@ -43,13 +43,19 @@ MAX = dict(actors=24, rooms=32, evidence=32, routes=16, waypoints=16,
 # glyph -> (tile index, flags); tile indices per docs/04_ASSETS.md
 GLYPH = {
     '#': (1, TF_SOLID), '.': (4, 0), '=': (21, TF_SHADOW), '+': (25, TF_DOOR),
-    'o': (33, TF_COVER), 'E': (49, TF_EVIDENCE | TF_INTERACT),
+    'o': (33, TF_COVER), 'F': (42, TF_COVER), 'L': (43, 0),
+    'E': (49, TF_EVIDENCE | TF_INTERACT),
     'I': (49, TF_INTERACT), 'C': (57, TF_SENSOR), 'X': (61, TF_EXIT),
 }
 
 # In-game palette (mirrors src/renderer.c s_palette_ingame).
-PALETTE = [0x0000,0x0111,0x0222,0x0344,0x0566,0x0788,0x0120,0x0250,
-           0x0481,0x0530,0x0a72,0x0700,0x0b20,0x0320,0x0556,0x0abc]
+# Slot 14 is the WARM SKIN HIGHLIGHT (0x0fa7), not the old 0x0556 - that was
+# one green step from slot 4's 0x0566 and bought nothing, while the portrait
+# ramp had no warm highlight to land on.  This table is shipped in every BWAD
+# and parse_pal() installs it at mission load, so it MUST match
+# s_palette_ingame in src/renderer.c or the renderer's palette is overwritten.
+PALETTE = [0x0000, 0x0112, 0x0124, 0x0246, 0x0579, 0x0abc, 0x0143, 0x03a9,
+    0x07fc, 0x0a54, 0x0fd6, 0x0a23, 0x0f54, 0x0522, 0x0fa7, 0x0eff]
 
 
 class MissionError(Exception):
@@ -229,11 +235,15 @@ def parse_route(s):
 
 
 def parse_objective(s):
-    t = s.lstrip('- ').split()
+    parts = s.split('"')
+    if len(parts) not in (1, 3):
+        raise MissionError(f"invalid objective caption: {s}")
+    label = parts[1] if len(parts) == 3 else ''
+    t = parts[0].lstrip('- ').split()
     if 'hidden' in t:      flags = 0x02   # OF_HIDDEN: real, but off the checklist
     elif 'optional' in t:  flags = 0x04
     else:                  flags = 0x01   # OF_REQUIRED (default)
-    return dict(type=t[0], target=t[1] if len(t) > 1 else '', flags=flags)
+    return dict(type=t[0], target=t[1] if len(t) > 1 else '', flags=flags, label=label)
 
 
 def parse_evidence(s):
@@ -421,6 +431,29 @@ def assemble(mission, mapdir):
     if len(mission['evidence']) > MAX['evidence']:
         raise MissionError("too many evidence records")
 
+    anchors = set()
+    for e in mission['evidence']:
+        if e['at'] is None:
+            continue
+        x, y = e['at']
+        if (solid(x, y) or grid[y][x] != 'E' or
+                cells[y * w + x][2] != room_id.get(e['room'])):
+            raise MissionError(f"{e['name']}: expected E in {e['room']} at {x},{y}")
+        if (x, y) in anchors:
+            raise MissionError(f"duplicate evidence anchor at {x},{y}")
+        anchors.add((x, y))
+    for door in mission['doors']:
+        x, y = door['x'], door['y']
+        if solid(x, y) or grid[y][x] != '+':
+            raise MissionError(f"expected a door at {x},{y}")
+
+    for key in ('INTEL_1', 'INTEL_2'):
+        if len(h.get(key, '')) > 33 or not h.get(key, '').isascii():
+            raise MissionError(f"{key} must fit 33 ASCII characters")
+    for obj in mission['objectives']:
+        if len(obj['label']) > 16 or not obj['label'].isascii():
+            raise MissionError(f"objective must fit 16 ASCII characters: {obj['label']}")
+
     # objective/evidence/actor name resolution sanity
     for o in mission['objectives']:
         if o['type'] not in OBJTYPE:
@@ -547,8 +580,49 @@ def assemble(mission, mapdir):
     oc = (office['x'] + office['w'] // 2, office['y'] + office['h'] // 2) if office else rk
     path = manh(rk, oc) + manh(oc, exit_tiles[0])
     tlim = int(h.get('TIME_LIMIT', '900'))
-    if tlim * 25 < path * 3:               # ~1 tile/tick, 3x margin for waiting
-        raise MissionError(f"winnability: time_limit {tlim}s too tight (path ~{path} tiles)")
+    # The agent WALKS: actor_step_period() in src/actors.c holds him to one
+    # tile per STEP_LOADED ticks worst case (wounded / hauling the box), at the
+    # 25 Hz logic rate.  Budget the whole path at that worst-case pace and
+    # still demand 3x headroom for hesitation, waiting and detours.
+    WALK_TICKS_PER_TILE = 11               # STEP_LOADED, the slowest gait
+    if tlim * 25 < path * WALK_TICKS_PER_TILE * 3:
+        raise MissionError(f"winnability: time_limit {tlim}s too tight "
+                           f"(path ~{path} tiles at {WALK_TICKS_PER_TILE} ticks/tile)")
+
+    # --- pacing: the dead-air contract -------------------------------------
+    # docs/02 section 2 states the rule plainly: never let BOTH streams - the
+    # wire and the van radio - stay calm for more than twenty seconds, and
+    # "the compiler warns on dead air > 30 s".  That check was specified and
+    # never written, so every mission in the game drifted past it unnoticed:
+    # M01 shipped 300 seconds of silence before its first beat and 940 seconds
+    # of nothing after its last, on a 1620-second clock, with the correct play
+    # during the gaps being to press nothing at all.  A design contract that
+    # nobody enforces is a design suggestion.  This is the enforcement.
+    #
+    # It counts scheduled beats only: wire lines and `at Ns` events.  The
+    # conditional events (`if alarm > 60`) are responses to the player, not
+    # content the mission is guaranteed to deliver, so they cannot be used to
+    # paper over a silent stretch.
+    MAX_DEAD = 30                      # seconds of silence on BOTH streams
+    MIN_TAIL_FRAC = 0.65               # the last beat must land this deep in
+    beats = sorted(set([ln['t0'] for ln in wire] +
+                       [ev['when'] for ev in mission['events']
+                        if ev['trigger'] == TRG['AT_TIME']]))
+    if not beats:
+        raise MissionError("pacing: no timed beats at all - nothing is ever "
+                           "scheduled to happen on either stream")
+    if beats[0] > MAX_DEAD:
+        raise MissionError(f"pacing: {beats[0]}s of silence before the first "
+                           f"beat (max {MAX_DEAD}s)")
+    for a, b in zip(beats, beats[1:]):
+        if b - a > MAX_DEAD:
+            raise MissionError(f"pacing: {b - a}s of dead air between {a}s "
+                               f"and {b}s (max {MAX_DEAD}s)")
+    if beats[-1] < tlim * MIN_TAIL_FRAC:
+        raise MissionError(
+            f"pacing: last beat at {beats[-1]}s leaves {tlim - beats[-1]}s of "
+            f"empty clock - only {100 * beats[-1] // tlim}% of {tlim}s is "
+            f"scripted, need {int(MIN_TAIL_FRAC * 100)}%")
 
     return dict(w=w, h=mh, cells=cells, rooms=rooms, room_id=room_id,
                 neigh=neigh, actors=mission['actors'], aname=aname,
@@ -662,7 +736,9 @@ def emit_evidence(d):
         tags = e['tags'] | (0x20 if e['locked'] else 0)          # ETAG_LOCKED
         rec += struct.pack('>H', tags)                           # tags
         rec += struct.pack('>BBBB', 1, collected, 0, 0)          # chain,collected,tick hi/lo
-        rec += b'\x00' * 18
+        # V16 uses three reserved bytes. Old records have a zero flag.
+        rec += bytes((1, *e['at'])) if e['at'] is not None else bytes(3)
+        rec += bytes(15)
         assert len(rec) == 32
         out += rec
     return bytes(out), 0
@@ -704,7 +780,9 @@ def emit_dlg(radios):
     # {len:1, chars:len} (no NUL).  Loaded into the engine's string pool.
     out = bytearray([len(radios) & 0xFF, 0])
     for s in radios:
-        b = s.encode('ascii', 'replace')[:63]
+        b = s.encode('ascii', 'replace')
+        if len(b) > 63:
+            raise MissionError(f"radio line exceeds 63 characters: {s}")
         out += bytes([len(b)]) + b
     return bytes(out), 0
 
@@ -795,6 +873,11 @@ def build_bwad(d, tiles_body=None, sfx_body=None, mod_body=None,
     ro, rof = emit_routes(d);            entries.append(('ROUT', ro, rof))
     ev, evf = emit_evidence(d);          entries.append(('EVID', ev, evf))
     ob, obf = emit_objectives(d);        entries.append(('OBJV', ob, obf))
+    note = b''.join(d['header'].get(k, '').encode('ascii').ljust(34, b'\0')
+                    for k in ('INTEL_1', 'INTEL_2'))
+    note += b''.join(o['label'].encode('ascii').ljust(17, b'\0')
+                     for o in d['objectives'])
+    entries.append(('NOTE', note, 0))
     en, enf, radios = emit_events(d);    entries.append(('EVNT', en, enf))
     if d['channels']:                    # wire console: channels + script + tape
         wi, wif = emit_wire(d);          entries.append(('WIRE', wi, wif))
@@ -889,14 +972,28 @@ def main(argv):
                 if not validate:
                     with open(out, 'wb') as f:
                         f.write(blob)
-                # Pressure: mission clock vs. ~12 s of real op time per path
-                # step (move + work + evade).  The campaign is tuned to ramp
-                # smoothly from ~4.5 (roomy) down to ~1.7 (tight); outliers
-                # get flagged so a regression is visible in `make test`.
+                # Pressure: how much clock is left once the night's script has
+                # actually run and the agent has walked out.
+                #
+                # This used to be tlim / (path * 12s) - twelve seconds of "real
+                # op time" per tile.  The agent walks a tile in 0.44s at his
+                # slowest gait, so that figure was never about walking: it was
+                # a fudge absorbing all the time players spent WAITING for a
+                # wire schedule that finished at 25-40% of the clock.  Once the
+                # pacing gate above forced the script to fill its own night,
+                # the fudge became meaningless and flagged every mission TIGHT.
+                #
+                # The honest model is what the player is actually up against:
+                # the last scheduled beat, plus the walk out, doubled for
+                # detours and evasion.  x1.0 means "no slack at all".
                 tlim = int(d['header'].get('TIME_LIMIT', '900'))
-                press = tlim / (max(d['path'], 1) * 12.0)
-                tag = "  [TIGHT!]" if press < 1.4 else \
-                      "  [LOOSE!]" if press > 5.0 else ""
+                walk_s = max(d['path'], 1) * 11.0 / 25.0     # STEP_LOADED gait
+                last_beat = max([ln['t0'] for ln in d['wire']] +
+                                [ev['when'] for ev in d['events']
+                                 if ev['trigger'] == TRG['AT_TIME']] + [0])
+                press = tlim / max(last_beat + walk_s * 2.0, 1.0)
+                tag = "  [TIGHT!]" if press < 1.05 else \
+                      "  [LOOSE!]" if press > 1.75 else ""
                 print(f"OK  {os.path.basename(path):24s} {len(blob):6d}B  "
                       f"WINNABLE(reach {d['reach']}, path~{d['path']})  "
                       f"{len(d['actors'])}a {len(d['rooms'])}r {len(d['routes'])}rt "

@@ -9,6 +9,6 @@
 #ifndef BW_VERSION_H
 #define BW_VERSION_H
 
-#define BW_VERSION "V7"
+#define BW_VERSION "V18"
 
 #endif /* BW_VERSION_H */

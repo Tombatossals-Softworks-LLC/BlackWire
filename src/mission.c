@@ -165,15 +165,27 @@ static long bw_read_file(const char *path, u8 *buf, long maxlen)
 #else
     BPTR fh;
     long n;
-    input_os_reclaim();                /* hand PORTS back so the disk can spin */
+#ifdef BW_DIAG
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x9A); }
+#endif
+    input_disk_busy(TRUE);
     fh = Open((STRPTR)path, MODE_OLDFILE);
+#ifdef BW_DIAG
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x9B); }
+#endif
     if (fh == 0) {
-        input_os_release();
+        input_disk_busy(FALSE);
         return -1;
     }
     n = Read(fh, buf, maxlen);
+#ifdef BW_DIAG
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x9C); }
+#endif
     Close(fh);
-    input_os_release();                /* re-take the keyboard */
+    input_disk_busy(FALSE);
+#ifdef BW_DIAG
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x9D); }
+#endif
     return n;
 #endif
 }
@@ -191,15 +203,15 @@ static int bw_write_file(const char *path, const u8 *buf, long len)
     return TRUE;
 #else
     BPTR fh;
-    input_os_reclaim();                /* hand PORTS back so the disk can spin */
+    input_disk_busy(TRUE);
     fh = Open((STRPTR)path, MODE_NEWFILE);
     if (fh == 0) {
-        input_os_release();
+        input_disk_busy(FALSE);
         return FALSE;
     }
     Write(fh, (void *)buf, len);
     Close(fh);
-    input_os_release();                /* re-take the keyboard */
+    input_disk_busy(FALSE);
     return TRUE;
 #endif
 }
@@ -207,6 +219,39 @@ static int bw_write_file(const char *path, const u8 *buf, long len)
 /* ------------------------------------------------------------------------- *
  * Payload parsers (each takes a pointer to the payload body).
  * ------------------------------------------------------------------------- */
+
+static u8 clamp_u8(u8 v, u32 cap) { return (u8)(v > cap ? cap : v); }
+
+/* How many records a table chunk really contains.
+ *
+ * Every one of these parsers used to read its count from the blob's first
+ * byte, iterate `i < count && i < MAX_x` - correctly bounded - and then write
+ * the UNCLAMPED count back into the header.  The copy was safe; the header was
+ * a loaded gun.  g_game.hdr.objective_count feeds eight `for (i = 0; i <
+ * g_game.hdr.objective_count; ++i)` loops over g_game.objectives[8] in
+ * renderer.c and mission.c, so a floppy claiming 200 objectives walked those
+ * loops off the end of the array - a reachable out-of-bounds read from a bad
+ * disk, in a game that reads its content from a 1989 floppy.
+ *
+ * Nothing was bounded by the chunk LENGTH either, so a truncated chunk read
+ * past the end of the loaded file while parsing.
+ *
+ * One helper now answers both: the count the blob claims, capped by what the
+ * chunk can physically hold AND by the engine's table size.  Callers use the
+ * return value for the loop and for the header, so the two cannot disagree. */
+static u8 chunk_n(const u8 *p, u32 len, u32 stride, u32 cap)
+{
+    u32 n, avail;
+    if (len < 2) return 0;
+    n = p[0];
+    avail = (len - 2) / stride;
+    if (n > avail) {
+        bw_log("BWAD: chunk shorter than its own record count.");
+        n = avail;
+    }
+    if (n > cap) n = cap;
+    return (u8)n;
+}
 
 static void parse_header(const u8 *p)
 {
@@ -217,21 +262,28 @@ static void parse_header(const u8 *p)
     g_game.hdr.rng_seed = rd16(p + 58);
     g_game.hdr.tileset_id = p[60];
     g_game.hdr.mod_id = p[61];
-    g_game.hdr.actor_count = p[62];
-    g_game.hdr.objective_count = p[63];
-    g_game.hdr.event_count = p[64];
-    g_game.hdr.evidence_count = p[65];
-    g_game.hdr.route_count = p[66];
-    g_game.hdr.room_count = p[67];
+    /* Clamp every count that indexes a fixed table: they come straight off the
+     * blob, and an over-large one walks a consumer loop off the end of its
+     * array.  The clamps for route_count and room_count used to sit ABOVE
+     * their own assignments, testing the previous mission's values and then
+     * being overwritten by the new disk's - dead code that read like a guard.
+     * Assign first, clamp second, and keep the two adjacent so it stays that
+     * way.  (The payload parsers clamp again against the chunk length; see
+     * chunk_n.  A count is not trusted from either direction.) */
+    g_game.hdr.actor_count     = clamp_u8(p[62], MAX_ACTORS);
+    g_game.hdr.objective_count = clamp_u8(p[63], MAX_OBJECTIVES);
+    g_game.hdr.event_count     = clamp_u8(p[64], MAX_EVENTS);
+    g_game.hdr.evidence_count  = clamp_u8(p[65], MAX_EVIDENCE);
+    g_game.hdr.route_count     = clamp_u8(p[66], MAX_ROUTES);
+    g_game.hdr.room_count      = clamp_u8(p[67], MAX_ROOMS);
     g_game.hdr.warrant_secs = rd16(p + 68);   /* legality window (0 = none) */
 }
 
-static void parse_pal(const u8 *p)
+static void parse_pal(const u8 *p, u32 len)
 {
     u16 pal[32];
-    u8 count = p[0];
+    u8 count = chunk_n(p, len, 2, 32);
     u8 i;
-    if (count > 32) count = 32;
     for (i = 0; i < count; ++i) {
         pal[i] = rd16(p + 2 + i * 2);
     }
@@ -240,10 +292,20 @@ static void parse_pal(const u8 *p)
 
 static void parse_map(const u8 *p, u32 len, int rle)
 {
-    u8 w = p[0], h = p[1];
-    int ncells = (int)w * (int)h;
+    u8 w, h;
+    int ncells;
     MapCell *dst = g_game.map;
     int idx = 0;
+    if (len < 2) return;
+    w = p[0]; h = p[1];
+    /* The dimensions come straight off the disk and g_game.map is a fixed
+     * MAP_MAX_CELLS array: an oversized (or corrupt) MAP chunk used to write
+     * clean past the end of it into whatever BSS followed.  Refuse it. */
+    if (w > MAP_MAX_W || h > MAP_MAX_H || w == 0 || h == 0) {
+        bw_log("BWAD: map larger than the engine's grid.");
+        return;
+    }
+    ncells = (int)w * (int)h;
 
     if (rle) {
         const u8 *q = p + 2;
@@ -262,6 +324,15 @@ static void parse_map(const u8 *p, u32 len, int rle)
         }
     } else {
         const u8 *q = p + 2;
+        /* The RLE path above walks with an `end` guard; this one ignored len
+         * entirely and read w*h*4 bytes on the strength of two header bytes,
+         * so a truncated MAP chunk read past the end of the loaded file.
+         * Cells the chunk does not contain stay as the zeroed table. */
+        int have = len < 2 ? 0 : (int)((len - 2) / 4);
+        if (have < ncells) {
+            bw_log("BWAD: map chunk shorter than its own dimensions.");
+            ncells = have;
+        }
         for (idx = 0; idx < ncells; ++idx) {
             dst[idx].tile = q[idx * 4 + 0];
             dst[idx].flags = q[idx * 4 + 1];
@@ -272,20 +343,20 @@ static void parse_map(const u8 *p, u32 len, int rle)
     tilemap_set(g_game.map, w, h);
 }
 
-static void parse_rooms(const u8 *p)
+static void parse_rooms(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
-    for (i = 0; i < count && i < MAX_ROOMS; ++i) {
+    u8 count = chunk_n(p, len, 16, MAX_ROOMS), i;
+    for (i = 0; i < count; ++i) {
         copyb((u8 *)&g_game.rooms[i], p + 2 + i * 16, 16);
     }
     g_game.hdr.room_count = count;
 }
 
-static void parse_actors(const u8 *p)
+static void parse_actors(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
+    u8 count = chunk_n(p, len, 64, MAX_ACTORS), i;
     g_game.rookie_id = ID_NONE;
-    for (i = 0; i < count && i < MAX_ACTORS; ++i) {
+    for (i = 0; i < count; ++i) {
         const u8 *b = p + 2 + i * 64;
         Actor *a = &g_game.actors[i];
         a->id = b[0];
@@ -321,19 +392,19 @@ static void parse_actors(const u8 *p)
     g_game.hdr.actor_count = count;
 }
 
-static void parse_routes(const u8 *p)
+static void parse_routes(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
-    for (i = 0; i < count && i < MAX_ROUTES; ++i) {
+    u8 count = chunk_n(p, len, 36, MAX_ROUTES), i;
+    for (i = 0; i < count; ++i) {
         copyb((u8 *)&g_game.routes[i], p + 2 + i * 36, 36);
     }
     g_game.hdr.route_count = count;
 }
 
-static void parse_evidence(const u8 *p)
+static void parse_evidence(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
-    for (i = 0; i < count && i < MAX_EVIDENCE; ++i) {
+    u8 count = chunk_n(p, len, 32, MAX_EVIDENCE), i;
+    for (i = 0; i < count; ++i) {
         const u8 *b = p + 2 + i * 32;
         Evidence *e = &g_game.evidence[i];
         e->evidence_id = b[0];
@@ -349,24 +420,27 @@ static void parse_evidence(const u8 *p)
         e->collected = b[11];
         e->collected_tick_hi = b[12];
         e->collected_tick_lo = b[13];
-        zerob(e->reserved, 18);
+        e->anchored = (u8)(b[14] == 1);
+        e->tx = b[15];
+        e->ty = b[16];
+        zerob(e->reserved, sizeof(e->reserved));
     }
     g_game.hdr.evidence_count = count;
 }
 
-static void parse_objectives(const u8 *p)
+static void parse_objectives(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
-    for (i = 0; i < count && i < MAX_OBJECTIVES; ++i) {
+    u8 count = chunk_n(p, len, 8, MAX_OBJECTIVES), i;
+    for (i = 0; i < count; ++i) {
         copyb((u8 *)&g_game.objectives[i], p + 2 + i * 8, 8);
     }
     g_game.hdr.objective_count = count;
 }
 
-static void parse_events(const u8 *p)
+static void parse_events(const u8 *p, u32 len)
 {
-    u8 count = p[0], i;
-    for (i = 0; i < count && i < MAX_EVENTS; ++i) {
+    u8 count = chunk_n(p, len, 8, MAX_EVENTS), i;
+    for (i = 0; i < count; ++i) {
         const u8 *b = p + 2 + i * 8;
         MissionEvent *e = &g_game.events[i];
         e->when = rd16(b + 0);
@@ -380,15 +454,22 @@ static void parse_events(const u8 *p)
     g_game.hdr.event_count = count;
 }
 
-static void parse_dlg(const u8 *p)
+static void parse_dlg(const u8 *p, u32 plen)
 {
-    u8 count = p[0], i;
+    const u8 *end = p + plen;
+    u8 count, i;
     const u8 *q = p + 2;
     int off = 0;
     s_dlg_count = 0;
-    for (i = 0; i < count && i < 32; ++i) {
-        u8 len = q[0];
+    if (plen < 2) return;
+    count = p[0];
+    if (count > 32) count = 32;
+    for (i = 0; i < count; ++i) {
+        u8 len;
+        if (q >= end) break;            /* the strings ran out before the count */
+        len = q[0];
         q++;
+        if (len > (u32)(end - q)) break;  /* a string that runs off the chunk */
         if (off + len + 1 > (int)sizeof(s_dlg_pool)) {
             break;
         }
@@ -419,6 +500,14 @@ static int parse_bwad(const u8 *buf, long n)
         return FALSE;
     }
     count = rd16(buf + 6);
+    /* The directory itself is 16 bytes an entry starting at byte 8, and the
+     * loop below indexes it with no check of its own - a corrupt count walked
+     * straight off the end of the loaded file before a single payload was
+     * even looked at. */
+    if ((u32)count > ((u32)n - 8) / 16) {
+        bw_log("BWAD: directory larger than the file.");
+        return FALSE;
+    }
 
     /* Clear the per-mission tables so unused slots read as empty. */
     zerob((u8 *)g_game.rooms, sizeof(g_game.rooms));
@@ -427,6 +516,8 @@ static int parse_bwad(const u8 *buf, long n)
     zerob((u8 *)g_game.routes, sizeof(g_game.routes));
     zerob((u8 *)g_game.objectives, sizeof(g_game.objectives));
     zerob((u8 *)g_game.events, sizeof(g_game.events));
+    zerob((u8 *)g_game.intro, sizeof(g_game.intro));
+    zerob((u8 *)g_game.caption, sizeof(g_game.caption));
     wire_reset();      /* a mission without a WIRE payload has no console */
     door_reset();      /* no locked doors unless the mission says so */
     vanheat_reset();   /* cold van */
@@ -436,26 +527,48 @@ static int parse_bwad(const u8 *buf, long n)
         u32 off = rd32(ent + 4);
         u32 len = rd32(ent + 8);
         u8 flags = ent[12];
-        const u8 *pl = buf + off;
-        if (off + len > (u32)n) {
+        const u8 *pl;
+        /* Written so neither side can wrap: off+len overflows u32 on a
+         * corrupt directory and would sail past this guard. */
+        if (off > (u32)n || len > (u32)n - off) {
             bw_log("BWAD: payload out of bounds.");
             return FALSE;
         }
-        if      (tag_is(ent, "HDR ")) parse_header(pl);
-        else if (tag_is(ent, "PAL ")) parse_pal(pl);
-        else if (tag_is(ent, "TILE")) render_set_tiles(chip_bind(pl, len), pl[0]);
-        else if (tag_is(ent, "SPGR")) render_set_sprites(chip_bind(pl, len), pl[0]);
-        else if (tag_is(ent, "PORT")) render_set_portraits(pl, pl[0]);
+        pl = buf + off;
+        if      (tag_is(ent, "HDR ")) {
+            if (len < 72) return FALSE;
+            parse_header(pl);
+        }
+        else if (tag_is(ent, "PAL ")) parse_pal(pl, len);
+        /* The asset banks are `count, pad, count * stride` and the renderer
+         * indexes them with entry * stride.  The count was taken on trust, so
+         * a PORT chunk claiming 40 faces made pl_portrait read 1 KB per face
+         * past the end of the bank.  chunk_n caps each by what the chunk can
+         * actually hold.  (Strides: renderer.c - tiles 128, SPRITE_BYTES 160,
+         * portraits PORTRAIT_W * PORTRAIT_H.) */
+        else if (tag_is(ent, "TILE"))
+            render_set_tiles(chip_bind(pl, len), chunk_n(pl, len, 128, 255));
+        else if (tag_is(ent, "SPGR"))
+            render_set_sprites(chip_bind(pl, len), chunk_n(pl, len, 160, 255));
+        else if (tag_is(ent, "PORT"))
+            render_set_portraits(pl, chunk_n(pl, len, 32 * 32, 255));
         else if (tag_is(ent, "MAP ")) parse_map(pl, len, flags & 1);
-        else if (tag_is(ent, "ROOM")) parse_rooms(pl);
-        else if (tag_is(ent, "ACTR")) parse_actors(pl);
-        else if (tag_is(ent, "ROUT")) parse_routes(pl);
-        else if (tag_is(ent, "EVID")) parse_evidence(pl);
-        else if (tag_is(ent, "OBJV")) parse_objectives(pl);
-        else if (tag_is(ent, "EVNT")) parse_events(pl);
-        else if (tag_is(ent, "WIRE")) wire_load(pl, len);
+        else if (tag_is(ent, "ROOM")) parse_rooms(pl, len);
+        else if (tag_is(ent, "ACTR")) parse_actors(pl, len);
+        else if (tag_is(ent, "ROUT")) parse_routes(pl, len);
+        else if (tag_is(ent, "EVID")) parse_evidence(pl, len);
+        else if (tag_is(ent, "OBJV")) parse_objectives(pl, len);
+        else if (tag_is(ent, "NOTE") && len >= 68) {
+            u8 j;
+            for (j = 0; j < 2; ++j)
+                copyb((u8 *)g_game.intro[j], pl + j * 34, 33);
+            for (j = 0; j < MAX_OBJECTIVES && 68u + (j + 1u) * 17u <= len; ++j)
+                copyb((u8 *)g_game.caption[j], pl + 68 + j * 17, 16);
+        }
+        else if (tag_is(ent, "EVNT")) parse_events(pl, len);
+        else if (tag_is(ent, "WIRE")) { if (!wire_load(pl, len)) return FALSE; }
         else if (tag_is(ent, "DOOR")) door_load(pl, len);
-        else if (tag_is(ent, "DLG ")) parse_dlg(pl);
+        else if (tag_is(ent, "DLG ")) parse_dlg(pl, len);
         else if (tag_is(ent, "SFX ")) audio_set_sfx_bank(chip_bind(pl, len), (u16)len);
         else if (tag_is(ent, "MOD ")) audio_set_module(chip_bind(pl, len));
         /* chip_bind copies the DMA-visible payloads to chip RAM on Amiga so
@@ -463,6 +576,10 @@ static int parse_bwad(const u8 *buf, long n)
     }
     return TRUE;
 }
+
+#ifdef TARGET_HOST
+int mission_parse_blob(const u8 *buf, long n) { return parse_bwad(buf, n); }
+#endif
 
 /* ------------------------------------------------------------------------- *
  * Load / unload.
@@ -500,11 +617,17 @@ int mission_load(const char *id)
         return FALSE;
     }
     mission_free_chip();            /* release the previous mission's chip RAM */
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x94); }
+#endif
     /* Bind the shared actor/portrait banks (loaded once, from the disk root -
      * they are identical for every mission, so they live outside the BWADs to
      * keep each ~20 KB smaller and the floppy loads that much faster).  A BWAD
      * that carried its own SPGR/PORT would override these below. */
     frontend_assets_ensure();
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+    { extern void render_diag_mark(u8 m); render_diag_mark(0x95); }
+#endif
 
     for (d = 0; dirs[d] != NULL; ++d) {
         long n;
@@ -515,7 +638,13 @@ int mission_load(const char *id)
         path[j] = 0;
 
         n = bw_read_file(path, s_load_buf, (long)sizeof(s_load_buf));
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+        { extern void render_diag_mark(u8 m); render_diag_mark(0x96); }
+#endif
         if (n >= 8 && parse_bwad(s_load_buf, n)) {
+#if defined(TARGET_AMIGA) && defined(BW_DIAG)
+            { extern void render_diag_mark(u8 m); render_diag_mark(0x97); }
+#endif
             room_graph_build();
             /* Rookie persistent stats are campaign-save data (not in the BWAD):
              * carry the grown rookie across missions. */
@@ -608,19 +737,16 @@ static u8  s_fe_assets_loaded;
 static void frontend_assets_ensure(void)
 {
     if (!s_fe_assets_loaded) {
+        long ns, np, ni;
 #ifdef TARGET_HOST
-        /* Sized ABOVE the real banks (sprites 17282, portraits 11266 bytes):
-         * a bank silently truncated by a small buffer draws its tail sprites/
-         * faces as zeros - invisible figures and a garbage CAM portrait. */
-        static u8 spr[24576];
+        /* Nine looks, four facings and six 160-byte masked frames. */
+        static u8 spr[2 + 9 * 24 * 160];
         static u8 por[16384];
         static u8 ico[2048];
-        long ns = bw_read_file("build/actors.bwsprites", spr, (long)sizeof(spr));
-        long np = bw_read_file("build/portraits.bwport", por, (long)sizeof(por));
-        long ni = bw_read_file("build/icons.bank", ico, (long)sizeof(ico));
-        s_fe_sprites   = (ns > 2) ? spr : 0;
-        s_fe_portraits = (np > 2) ? por : 0;
-        s_fe_icons     = (ni > 2) ? ico : 0;
+        ns = bw_read_file("build/actors.bwsprites", spr, (long)sizeof(spr));
+        np = bw_read_file("build/portraits.bwport", por, (long)sizeof(por));
+        ni = bw_read_file("build/icons.bank", ico, (long)sizeof(ico));
+        s_fe_sprites = spr; s_fe_portraits = por; s_fe_icons = ico;
 #else
         u16 sl = 0, pl = 0, il = 0, ml = 0;
         s_fe_sprites   = fe_load("actors.bwsprites", &sl);           /* chip */
@@ -632,7 +758,13 @@ static void frontend_assets_ensure(void)
          * bank it lives at the disk root and loads ONCE (Paula -> chip).
          * A BWAD carrying its own MOD chunk still overrides in parse. */
         s_fe_mission_mod = fe_load("bw_tension_01.mod", &ml);
+        ns = sl; np = pl; ni = il;
 #endif
+        /* A short read must never become a blitter source. */
+        if (ns < 2 || s_fe_sprites[1] != 24 || s_fe_sprites[0] > 10 ||
+            ns != 2L + s_fe_sprites[0] * 3840L) s_fe_sprites = NULL;
+        if (np < 2 || np != 2L + s_fe_portraits[0] * 1024L) s_fe_portraits = NULL;
+        if (ni < 2 || ni != 2L + s_fe_icons[0] * 64L) s_fe_icons = NULL;
         s_fe_assets_loaded = 1;
     }
     if (s_fe_sprites)   render_set_sprites(s_fe_sprites, s_fe_sprites[0]);
@@ -714,7 +846,7 @@ void mission_start(void)
     g_game.evidence_score = 0;
     g_game.result = RESULT_RUNNING;
     g_game.fail_reason = FAIL_NONE;
-    g_game.flags &= (u8)~(GF_ACTION_MODE | GF_PAUSED | GF_TRACE_LEFT);
+    g_game.flags &= (u8)~(GF_ACTION_MODE | GF_PAUSED | GF_TRACE_LEFT | GF_RUSH);
 
     zerob(g_game.cmd_uses, CMD_COUNT);   /* fresh play-style histogram */
     evidence_init();
@@ -749,7 +881,7 @@ void mission_start(void)
     }
     render_anim_reset();                 /* everyone starts standing */
     audio_play_mod(g_game.hdr.mod_id);
-    bw_log("Comms check. Rookie, you read me?");
+    bw_log("Nest to Sparrow. Check in.");
 }
 
 /* --- The legality window (doc 05, M06) ----------------------------------- */
@@ -786,6 +918,7 @@ void mission_step(void)
     if (g_game.result != RESULT_RUNNING) {
         return;
     }
+    exfil_step();
     g_game.mission_clock++;
     warrant_step();           /* burn down the legality window, warn on lapse */
     mission_events_step();
@@ -872,7 +1005,21 @@ const char *mission_result_name(u8 result)
  * Campaign persistence (save/load).  The save file is a 4-byte 'BWSV' magic
  * followed by the CampaignState.
  * ------------------------------------------------------------------------- */
+#ifdef BW_REPLAY
+#ifdef TARGET_HOST
+#define SAVE_PATH "build/replay.sav"
+void campaign_use_test_save(void) { }
+#else
+#define SAVE_PATH "RAM:blackwire-replay.sav"
+#endif
+#elif defined(TARGET_HOST)
+/* A checkout can hold a real campaign next to the executable. */
+static const char *s_save_path = "blackwire.sav";
+void campaign_use_test_save(void) { s_save_path = "build/selftest.sav"; }
+#define SAVE_PATH s_save_path
+#else
 #define SAVE_PATH "blackwire.sav"
+#endif
 
 void campaign_reset(void)
 {
@@ -899,7 +1046,13 @@ int campaign_load(void)
         buf[0] == 'B' && buf[1] == 'W' && buf[2] == 'S' && buf[3] == 'V' &&
         buf[4] == SAVE_VERSION) {
         copyb((u8 *)&g_campaign, buf + 4, (int)sizeof(CampaignState));
+        /* Clamp BOTH ways: a corrupt or hand-edited save with unlocked or
+         * selected past the campaign made `1u << g_campaign.selected`
+         * undefined and fed out-of-range indices to campaign_mission_id,
+         * counts_ingest_mission and the consequence flags. */
         if (g_campaign.unlocked < 1) g_campaign.unlocked = 1;
+        if (g_campaign.unlocked > CAMPAIGN_COUNT)
+            g_campaign.unlocked = CAMPAIGN_COUNT;
         if (g_campaign.selected >= g_campaign.unlocked)
             g_campaign.selected = (u8)(g_campaign.unlocked - 1);
         return TRUE;
@@ -1156,10 +1309,10 @@ void objective_complete(u8 type, u8 param)
         if (o->state != 0 || o->type != type) {
             continue;
         }
-        if (o->param_a == ID_NONE || o->param_a == param || type == OBJ_EXTRACT) {
+        if (o->param_a == ID_NONE || o->param_a == param) {
             o->state = 1;
             audio_sfx(SFX_OBJECTIVE);          /* the motif: one box ticked */
-            bw_log("Objective complete.");
+            bw_log(g_game.caption[i][0] ? g_game.caption[i] : "Objective complete.");
             if (type == OBJ_EXTRACT) {
                 resolve_notrace();             /* the no-trace beat settles on exit */
             }

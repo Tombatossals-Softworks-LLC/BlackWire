@@ -89,4 +89,11 @@ u8 room_at(int tx, int ty);
  */
 u8 room_path_first(u8 from_room, u8 to_room);
 
+/*
+ * room_link_tile - the doorway tile linking room 'a' to room 'b' (a TF_DOOR
+ * on a's edge whose far side is in b).  TRUE if found; (tx,ty) receive it.
+ * This is what turns the room-graph route into somewhere to actually walk.
+ */
+int room_link_tile(u8 a, u8 b, u8 *tx, u8 *ty);
+
 #endif /* BW_TILEMAP_H */
