@@ -8,6 +8,7 @@
  */
 #include "evidence.h"
 #include "tilemap.h"
+#include "renderer.h"
 #include "combat.h"
 #include "mission.h"    /* warrant_valid - the legality window (doc 05 M06) */
 
@@ -55,6 +56,35 @@ Evidence *evidence_find_in_room(u8 room)
     return NULL;
 }
 
+Evidence *evidence_at(int tx, int ty)
+{
+    MapCell *c = tilemap_cell(tx, ty);
+    u8 i;
+    if (c == NULL || !(c->flags & TF_EVIDENCE)) return NULL;
+    for (i = 0; i < g_game.hdr.evidence_count; ++i) {
+        Evidence *e = &g_game.evidence[i];
+        if (e->source_room != c->room || e->collected != COLL_HIDDEN ||
+            (e->tags & ETAG_LOCKED)) continue;
+        if (e->anchored) {
+            if (e->tx == tx && e->ty == ty) return e;
+        } else if (e->type != EV_PHOTO && e->type != EV_BUG_RECORDING &&
+                   e->type != EV_WITNESS && e->type != EV_AUDIO) {
+            return e;  /* room-only physical items in pre-V16 BWADs */
+        }
+    }
+    return NULL;
+}
+
+void evidence_clear_tile(int tx, int ty)
+{
+    MapCell *c = tilemap_cell(tx, ty);
+    if (c != NULL && (c->flags & TF_EVIDENCE)) {
+        c->flags &= (u8)~(TF_EVIDENCE | TF_INTERACT);
+        c->tile = 4;
+        render_radar_invalidate();
+    }
+}
+
 Evidence *evidence_capture(u8 type, u8 source_actor, u8 room, u8 chain_valid)
 {
     Evidence *e = NULL;
@@ -76,6 +106,8 @@ Evidence *evidence_capture(u8 type, u8 source_actor, u8 room, u8 chain_valid)
         e = &g_game.evidence[g_game.hdr.evidence_count];
         e->evidence_id = g_game.hdr.evidence_count;
         e->type = type;
+        e->anchored = 0;
+        e->collected = COLL_HIDDEN;
         e->mission_id = (u8)g_game.hdr.rng_seed; /* cheap mission tag */
         e->source_room = room;
         e->tags = 0;
@@ -91,9 +123,13 @@ Evidence *evidence_capture(u8 type, u8 source_actor, u8 room, u8 chain_valid)
         e->risk = (u8)(g_game.alarm);
         g_game.hdr.evidence_count++;
     }
-    if (e == NULL) {
-        return NULL;                            /* table full */
-    }
+    return evidence_take(e, source_actor, chain_valid);
+}
+
+Evidence *evidence_take(Evidence *e, u8 source_actor, u8 chain_valid)
+{
+    if (e == NULL || e->collected != COLL_HIDDEN || (e->tags & ETAG_LOCKED))
+        return NULL;
 
     /* An illegal seizure: the warrant has lapsed, or the item was never under it
      * (fruit of the poisoned tree, doc 05 M06).  It still lands - and it is
@@ -127,21 +163,11 @@ Evidence *evidence_capture(u8 type, u8 source_actor, u8 room, u8 chain_valid)
 
 void evidence_spoil_at(int tx, int ty)
 {
-    MapCell *c = tilemap_cell(tx, ty);
-    u8 room, i;
-    if (c == NULL || !(c->flags & TF_EVIDENCE)) {
-        return;
-    }
-    room = c->room;
-    for (i = 0; i < g_game.hdr.evidence_count; ++i) {
-        Evidence *e = &g_game.evidence[i];
-        if (e->source_room == room && e->collected != COLL_SPOILED) {
-            e->collected = COLL_SPOILED;
-            /* Once spoiled at the source, scrub the tile so it can't re-trigger. */
-            c->flags &= ~TF_EVIDENCE;
-            bw_log("Records destroyed. That's gone for good.");
-            return;
-        }
+    Evidence *e = evidence_at(tx, ty);
+    if (e != NULL) {
+        e->collected = COLL_SPOILED;
+        evidence_clear_tile(tx, ty);
+        bw_log("Records destroyed. That's gone for good.");
     }
 }
 

@@ -4,13 +4,12 @@
 #   make host      native test build of the portable engine (default)
 #   make test      build host + run the deterministic self-test
 #   make amiga      cross-build the Amiga hunk executable (vbcc/vasm/vlink)
-#   make adf       build + pack disk1.adf / disk2.adf (amitools xdftool)
+#   make adf       build + pack build/blackwire.adf (amitools xdftool)
 #   make missions  compile data/missions/*.mission -> BWAD (tools/bwmission)
 #   make clean
 #
-# The Amiga and ADF targets degrade gracefully: if the cross-toolchain is not
-# installed they print how to get it instead of failing cryptically, so the
-# repository is useful on a plain host.  See docs/01_TECHNICAL_DESIGN.md s17.
+# The host target works without a cross toolchain. An explicit disk build
+# must report missing tools or assets before touching release/.
 # =============================================================================
 
 # --- Layout ------------------------------------------------------------------
@@ -47,14 +46,14 @@ XDFTOOL  ?= xdftool
 BWMISSION ?= python3 $(TOOLS_DIR)/bwmission.py
 GENTILES    ?= python3 $(TOOLS_DIR)/gentiles.py
 GENSPRITES  ?= python3 $(TOOLS_DIR)/gensprites.py
-GENPORTRAIT ?= python3 $(TOOLS_DIR)/genportrait.py
+GENPORTRAIT ?= python3 $(TOOLS_DIR)/packart.py cast
 GENSFX      ?= python3 $(TOOLS_DIR)/gensfx.py
 GENICONS    ?= python3 $(TOOLS_DIR)/genicons.py
 GENMOD      ?= python3 $(TOOLS_DIR)/genmod.py
-GENSPLASH   ?= python3 $(TOOLS_DIR)/gensplash.py
-GENBRIEF    ?= python3 $(TOOLS_DIR)/genbrief.py
-GENENDING   ?= python3 $(TOOLS_DIR)/genending.py
-GENDEFEAT   ?= python3 $(TOOLS_DIR)/gendefeat.py
+GENSPLASH   ?= python3 $(TOOLS_DIR)/packart.py splash
+GENBRIEF    ?= python3 $(TOOLS_DIR)/packart.py brief
+GENENDING   ?= python3 $(TOOLS_DIR)/packart.py ending
+GENDEFEAT   ?= python3 $(TOOLS_DIR)/packart.py defeat
 TILESET     := $(BUILD_DIR)/industrial_a.bwtiles
 TILESET2    := $(BUILD_DIR)/office_a.bwtiles
 SPRITEBANK  := $(BUILD_DIR)/actors.bwsprites
@@ -69,7 +68,7 @@ ENDINGIMG   := $(BUILD_DIR)/ending.bwimg
 DEFEATIMG   := $(BUILD_DIR)/defeat.bwimg
 
 # =============================================================================
-.PHONY: all host test smoke campaign screenshot screenshot-action screenshot-club screenshot-records screenshot-union screenshot-kedzie screenshot-carini screenshot-packinghouse screenshot-fundraiser screenshot-wacker screenshot-quiet screenshot-gunfire screenshot-vanmade screenshot-blackout screenshot-bench screenshot-caseboard screenshot-wireroom screenshot-dossier screenshot-skill screenshot-debrief screenshot-campaign screenshot-title screenshot-brief screenshot-ending screenshot-finalchoice screenshot-defeat screenshot-controls screenshot-splash amiga adf release missions tiles sprites portraits icons sfx mod splash brief ending defeat clean help
+.PHONY: all host test smoke campaign screenshot screenshot-action screenshot-club screenshot-records screenshot-union screenshot-kedzie screenshot-carini screenshot-packinghouse screenshot-fundraiser screenshot-wacker screenshot-quiet screenshot-gunfire screenshot-vanmade screenshot-blackout screenshot-bench screenshot-caseboard screenshot-wireroom screenshot-dossier screenshot-skill screenshot-debrief screenshot-campaign screenshot-title screenshot-brief screenshot-ending screenshot-finalchoice screenshot-defeat screenshot-controls screenshot-splash video amiga adf release missions tiles sprites portraits icons sfx mod splash brief ending defeat clean help
 all: host
 
 help:
@@ -83,9 +82,19 @@ $(HOST_BIN): $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	@echo "built $@"
 
 # --- Tests -------------------------------------------------------------------
-test: $(HOST_BIN)
+# `test` depends on `missions` because the self-test LOADS one.  The bake-parity
+# and malformed-container checks drive a real compiled BWAD through the real
+# loader, so without the data they either fail for the wrong reason or skip and
+# report green - both worse than being slow.  This target used to depend on the
+# binary alone and passed locally only because build/ happened to be warm; on a
+# clean checkout (and in CI) it failed with "BWAD not found".
+$(BUILD_DIR)/replay: $(SOURCES) $(HEADERS) tools/playthrough.h | $(BUILD_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -DBW_REPLAY $(SOURCES) -o $@
+
+test: $(HOST_BIN) $(BUILD_DIR)/replay missions splash brief ending defeat
 	@echo "== host self-test =="
 	@$(HOST_BIN) selftest
+	@$(BUILD_DIR)/replay
 	@$(MAKE) --no-print-directory smoke
 
 # Winnability smoke-test: every mission must be solvable - the rookie can reach
@@ -103,7 +112,8 @@ smoke:
 screenshot: $(HOST_BIN) missions
 	@$(HOST_BIN) screenshot
 	@if command -v python3 >/dev/null 2>&1; then \
-		python3 $(TOOLS_DIR)/ppm2png.py $(BUILD_DIR)/van.ppm $(BUILD_DIR)/van.png; \
+		python3 $(TOOLS_DIR)/ppm2png.py $(BUILD_DIR)/van.ppm $(BUILD_DIR)/van.png && \
+		python3 $(TOOLS_DIR)/ppm2png.py $(BUILD_DIR)/hold.ppm $(BUILD_DIR)/hold.png; \
 	else \
 		echo "wrote $(BUILD_DIR)/van.ppm (install python3 to get a PNG)"; \
 	fi
@@ -257,7 +267,7 @@ screenshot-campaign: $(HOST_BIN)
 	fi
 
 # 32-colour noir title screen (SCREEN_TITLE): the 5-bitplane static-screen path.
-screenshot-title: $(HOST_BIN)
+screenshot-title: $(HOST_BIN) splash
 	@$(HOST_BIN) title
 	@if command -v python3 >/dev/null 2>&1; then \
 		python3 $(TOOLS_DIR)/ppm2png.py $(BUILD_DIR)/title.ppm $(BUILD_DIR)/title.png; \
@@ -310,6 +320,32 @@ screenshot-controls: $(HOST_BIN)
 		echo "wrote $(BUILD_DIR)/controls.ppm (install python3 to get a PNG)"; \
 	fi
 
+# --- Marketing video --------------------------------------------------------
+# Record three scenes frame-by-frame from the REAL engine (pixel-exact with
+# the Amiga) and encode each to an MP4 (3x nearest) + a looping GIF (2x), plus
+# a back-to-back sizzle reel.  Deliverables land in presskit/video/.  Needs
+# ffmpeg; the recorder itself is built into the host binary.
+VIDEO_DIR := presskit/video
+REC_DIR   := $(BUILD_DIR)/rec
+video: $(HOST_BIN) missions
+	@command -v ffmpeg >/dev/null 2>&1 || { echo "ffmpeg not found (apt-get install ffmpeg)"; exit 1; }
+	@mkdir -p $(REC_DIR) $(VIDEO_DIR)
+	@for s in title casefiles mission; do \
+		rm -f $(REC_DIR)/$${s}_*.ppm; \
+		echo "recording $$s..."; \
+		$(HOST_BIN) record $$s $(REC_DIR) >/dev/null; \
+		ffmpeg -y -framerate 25 -i $(REC_DIR)/$$s'_%04d.ppm' \
+		  -vf "scale=960:768:flags=neighbor" -c:v libx264 -pix_fmt yuv420p \
+		  -crf 18 -movflags +faststart $(VIDEO_DIR)/$$s.mp4 -loglevel error; \
+		ffmpeg -y -framerate 25 -i $(REC_DIR)/$$s'_%04d.ppm' \
+		  -vf "scale=640:512:flags=neighbor,split[a][b];[a]palettegen=max_colors=64[p];[b][p]paletteuse=dither=bayer:bayer_scale=3" \
+		  -loop 0 $(VIDEO_DIR)/$$s.gif -loglevel error; \
+		echo "  -> $(VIDEO_DIR)/$$s.mp4 + .gif"; \
+	done
+	@printf "file '%s'\n" "$(CURDIR)/$(VIDEO_DIR)/title.mp4" "$(CURDIR)/$(VIDEO_DIR)/casefiles.mp4" "$(CURDIR)/$(VIDEO_DIR)/mission.mp4" > $(REC_DIR)/concat.txt
+	@ffmpeg -y -f concat -safe 0 -i $(REC_DIR)/concat.txt -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart $(VIDEO_DIR)/sizzle_reel.mp4 -loglevel error
+	@echo "built $(VIDEO_DIR)/ (title, casefiles, mission, sizzle_reel)"
+
 # --- Amiga cross build -------------------------------------------------------
 amiga: | $(BUILD_DIR)
 	@if ! command -v $(VC) >/dev/null 2>&1; then \
@@ -318,7 +354,7 @@ amiga: | $(BUILD_DIR)
 		echo "  ./tools/setup-amiga-toolchain.sh   # then export VBCC / PATH as printed"; \
 		echo "or install vbcc yourself and:  make amiga VC=/path/to/vc"; \
 		echo "See docs/BUILD_AMIGA.md and docs/01_TECHNICAL_DESIGN.md s17."; \
-		exit 0; \
+		exit 1; \
 	elif [ -f "$(PTPLAYER_ASM)" ] && command -v $(VASM) >/dev/null 2>&1; then \
 		echo "assembling ptplayer ($(PTPLAYER_ASM))..."; \
 		$(VASM) -Fhunk -m68000 -o $(PTPLAYER_O) $(PTPLAYER_ASM) && \
@@ -341,10 +377,13 @@ amiga: | $(BUILD_DIR)
 # S/startup-sequence that runs the game, the hunk executable, and the compiled
 # mission BWADs at the disk root (the loader's "" search path finds them).
 # Boot it on an A500 in FS-UAE/WinUAE with a Kickstart ROM (user-supplied).
+DISK_MISSIONS := $(patsubst $(DATA_DIR)/missions/%.mission,$(BUILD_DIR)/%.bwad,$(wildcard $(DATA_DIR)/missions/*.mission))
+DISK_ASSETS := $(SFXBANK) $(SPRITEBANK) $(PORTRAITS) $(ICONBANK) $(MODFILE) $(MENUMOD) \
+               $(SPLASH) $(BRIEFIMG) $(ENDINGIMG) $(DEFEATIMG)
 adf: amiga missions splash brief ending defeat
 	@if ! command -v $(XDFTOOL) >/dev/null 2>&1; then \
 		echo "xdftool (amitools) not found; install with: pip install amitools"; \
-		exit 0; \
+		exit 1; \
 	fi
 	@echo "packing bootable $(BUILD_DIR)/blackwire.adf ..."
 	@printf 'blackwire\n' > $(BUILD_DIR)/startup-sequence
@@ -353,19 +392,9 @@ adf: amiga missions splash brief ending defeat
 	@$(XDFTOOL) $(BUILD_DIR)/blackwire.adf makedir s
 	@$(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(BUILD_DIR)/startup-sequence s/startup-sequence
 	@$(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(AMIGA_BIN) blackwire
-	@for m in $(BUILD_DIR)/*.bwad; do \
-		$(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $$m `basename $$m`; \
+	@set -e; for asset in $(DISK_MISSIONS) $(DISK_ASSETS); do \
+		$(XDFTOOL) $(BUILD_DIR)/blackwire.adf write "$$asset" "$$(basename "$$asset")"; \
 	done
-	@[ -f $(SFXBANK) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(SFXBANK) sfx.bank || true
-	@[ -f $(SPRITEBANK) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(SPRITEBANK) actors.bwsprites || true
-	@[ -f $(PORTRAITS) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(PORTRAITS) portraits.bwport || true
-	@[ -f $(ICONBANK) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(ICONBANK) icons.bank || true
-	@[ -f $(MODFILE) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(MODFILE) `basename $(MODFILE)` || true
-	@[ -f $(MENUMOD) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(MENUMOD) `basename $(MENUMOD)` || true
-	@[ -f $(SPLASH) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(SPLASH) splash.bwimg || true
-	@[ -f $(BRIEFIMG) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(BRIEFIMG) brief.bwimg || true
-	@[ -f $(ENDINGIMG) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(ENDINGIMG) ending.bwimg || true
-	@[ -f $(DEFEATIMG) ] && $(XDFTOOL) $(BUILD_DIR)/blackwire.adf write $(DEFEATIMG) defeat.bwimg || true
 	@echo "built $(BUILD_DIR)/blackwire.adf (boot on A500 with a Kickstart ROM)"
 
 # --- Release disk ------------------------------------------------------------
@@ -373,18 +402,18 @@ adf: amiga missions splash brief ending defeat
 # tested).  See release/README.md.
 release: adf
 	@mkdir -p release
-	@if [ -f $(BUILD_DIR)/blackwire.adf ]; then \
-		cp $(BUILD_DIR)/blackwire.adf release/blackwire.adf; \
-		echo "release/blackwire.adf ready ($$(wc -c < release/blackwire.adf) bytes)"; \
-	else \
-		echo "no ADF built (need vbcc + xdftool); release/blackwire.adf unchanged."; \
-	fi
+	@cp $(BUILD_DIR)/blackwire.adf release/blackwire.adf
+	@echo "release/blackwire.adf ready ($$(wc -c < release/blackwire.adf) bytes)"
 
 # --- Asset generation --------------------------------------------------------
+$(BUILD_DIR)/%.bwtiles: $(TOOLS_DIR)/gentiles.py | $(BUILD_DIR)
+	$(GENTILES) --set $* --out $@
+
 # Generate the planar noir tileset (real 16x16 4bpp tiles) into build/.
-tiles: | $(BUILD_DIR)
+LOCATIONS := club hall exchange basement packing hotel wacker rooms
+tiles: $(LOCATIONS:%=$(BUILD_DIR)/%.bwtiles) | $(BUILD_DIR)
 	@if [ -f $(TOOLS_DIR)/gentiles.py ]; then \
-		$(GENTILES) --out $(TILESET); \
+		$(GENTILES) --out $(TILESET) && \
 		$(GENTILES) --set office_a --out $(TILESET2); \
 	else \
 		echo "tools/gentiles.py not present."; \
@@ -398,13 +427,8 @@ sprites: | $(BUILD_DIR)
 		echo "tools/gensprites.py not present."; \
 	fi
 
-# Generate the rookie portrait bank (32x32 chunky noir faces) into build/.
-portraits: | $(BUILD_DIR)
-	@if [ -f $(TOOLS_DIR)/genportrait.py ]; then \
-		$(GENPORTRAIT) --out $(PORTRAITS); \
-	else \
-		echo "tools/genportrait.py not present."; \
-	fi
+portraits: data/art/cast.png $(TOOLS_DIR)/packart.py | $(BUILD_DIR)
+	@$(GENPORTRAIT) --out $(PORTRAITS)
 
 # Generate the HUD icon bank (8x8 noir glyphs: clock/tape/heat/eye/folder) into build/.
 icons: | $(BUILD_DIR)
@@ -435,18 +459,11 @@ image: | $(BUILD_DIR)
 		python3 $(TOOLS_DIR)/genimage.py $(IMG) --out $(OUT); \
 	fi
 
-# Bake the boot-splash hero picture (a full-screen .bwimg) into build/.  This is
-# the hand-art pipeline in action: gensplash paints a 320x256 noir illustration
-# and genimage bakes it to the native 5-bitplane format the splash displays.
-splash: | $(BUILD_DIR)
-	@if [ -f $(TOOLS_DIR)/gensplash.py ]; then \
-		$(GENSPLASH) --out $(SPLASH); \
-	else \
-		echo "tools/gensplash.py not present."; \
-	fi
+splash: data/art/splash.png $(TOOLS_DIR)/packart.py | $(BUILD_DIR)
+	@$(GENSPLASH) --out $(SPLASH)
 
 # The baked boot splash (SCREEN_SPLASH) rendered through the host path.
-screenshot-splash: $(HOST_BIN) splash
+screenshot-splash: $(HOST_BIN) splash brief
 	@$(HOST_BIN) splash
 	@if command -v python3 >/dev/null 2>&1; then \
 		python3 $(TOOLS_DIR)/ppm2png.py $(BUILD_DIR)/splash.ppm $(BUILD_DIR)/splash.png; \
@@ -454,37 +471,19 @@ screenshot-splash: $(HOST_BIN) splash
 		echo "wrote $(BUILD_DIR)/splash.ppm (install python3 to get a PNG)"; \
 	fi
 
-# Bake the briefing backdrop (a lamp-lit noir dossier folder) into build/.  The
-# engine composites the live mission text over it (renderer.c brief_overlay).
-brief: | $(BUILD_DIR)
-	@if [ -f $(TOOLS_DIR)/genbrief.py ]; then \
-		$(GENBRIEF) --out $(BRIEFIMG); \
-	else \
-		echo "tools/genbrief.py not present."; \
-	fi
+brief: data/art/brief.png data/art/street.png $(TOOLS_DIR)/packart.py | $(BUILD_DIR)
+	@$(GENBRIEF) --out $(BRIEFIMG)
 
-# Bake the epilogue backdrop (dawn breaking over the city) into build/.  The
-# engine composites the live verdict/narration over it (ending_overlay).
-ending: | $(BUILD_DIR)
-	@if [ -f $(TOOLS_DIR)/genending.py ]; then \
-		$(GENENDING) --out $(ENDINGIMG); \
-	else \
-		echo "tools/genending.py not present."; \
-	fi
+ending: data/art/ending.png data/art/recorder.png $(TOOLS_DIR)/packart.py | $(BUILD_DIR)
+	@$(GENENDING) --out $(ENDINGIMG)
 
-# Bake the defeat backdrop (rain over the severed, sparking wire) into build/.
-# The engine composites the live failure verdict over it (defeat_overlay).
-defeat: | $(BUILD_DIR)
-	@if [ -f $(TOOLS_DIR)/gendefeat.py ]; then \
-		$(GENDEFEAT) --out $(DEFEATIMG); \
-	else \
-		echo "tools/gendefeat.py not present."; \
-	fi
+defeat: data/art/defeat.png data/art/disk.png $(TOOLS_DIR)/packart.py | $(BUILD_DIR)
+	@$(GENDEFEAT) --out $(DEFEATIMG)
 
 # Generate the ProTracker music beds (mission tension + menu noir) into build/.
 mod: | $(BUILD_DIR)
 	@if [ -f $(TOOLS_DIR)/genmod.py ]; then \
-		$(GENMOD) --song tension --out $(MODFILE); \
+		$(GENMOD) --song tension --out $(MODFILE) && \
 		$(GENMOD) --song menu --out $(MENUMOD); \
 	else \
 		echo "tools/genmod.py not present."; \
@@ -510,6 +509,7 @@ missions: tiles sprites portraits icons sfx mod
 		echo "compiling missions -> BWAD (tiles)..."; \
 		$(BWMISSION) $(DATA_DIR)/missions/*.mission --maps $(DATA_DIR)/maps \
 			--tiles $(TILESET) --tileset office_a=$(TILESET2) \
+			$(foreach loc,$(LOCATIONS),--tileset $(loc)=$(BUILD_DIR)/$(loc).bwtiles) \
 			--out $(BUILD_DIR); \
 	else \
 		echo "tools/bwmission.py not present yet (milestone M2)."; \

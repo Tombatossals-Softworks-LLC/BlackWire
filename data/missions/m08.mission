@@ -12,11 +12,13 @@
 
 MISSION_ID:  M08_FUNDRAISER
 TITLE:       The Fundraiser
+INTEL_1:     ROAN IS HANDING OVER THE BOOKS.
+INTEL_2:     CATCH THE NEW MAN ON C2 AND FILM.
 MAP:         m08_marshall
-TILESET:     office_a
+TILESET:     hotel
 MOD:         bw_tension_01
-TIME_LIMIT:  960            # 16:00 - the whole long evening
-TAPE_SECONDS: 240           # 4:00 - three bugs, one earpiece
+TIME_LIMIT:  420            # 7:00 - was 960 with the last beat at 150s
+TAPE_SECONDS: 150           # 2:30 - three bugs, one earpiece
 
 SEED:        0x08C4
 
@@ -47,11 +49,12 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - PHOTO      suspect_successor  required     # the handoff: who Roan hands to
-  - RECORD     intro_tape         required     # the introduction, on the suite bug
-  - EXTRACT    rookie_agent       required
-  - PLANT_BUG  room_ballroom      optional     # a wire under the head table
-  - AVOID_ALARM silent            optional     # a silent op: zero incidents
+  - PHOTO      suspect_successor  required "PHOTO SUCCESSOR"     # the handoff: who Roan hands to
+  - RECORD     intro_tape         required "C2 INTRODUCTION"     # the introduction, on the suite bug
+  - EXTRACT    rookie_agent       required "EXIT GALA"
+  - PLANT_BUG  room_ballroom      optional "BUG BALLROOM"     # a wire under the head table
+  - RECORD     toast_tape         optional "C1 THE TOAST"
+  - AVOID_ALARM silent            optional "STAY OFF CAMERA"     # a silent op: zero incidents
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -68,6 +71,10 @@ EVIDENCE:
                     legal 180  reliability 200  risk 90
                     tags CORRUPTION
 
+  - toast_tape      type BUG_RECORDING  room room_ballroom
+                    legal 110  reliability 175  risk 60
+                    tags CORRUPTION     locked
+
 # --- Wire console -----------------------------------------------------------
 # Three bugs: the head table (planted tonight), the suite where the books change
 # hands, and the coat-check line.  The redacted word ("SIGNS") is a Bench beat
@@ -79,12 +86,21 @@ CHANNELS:
 
 WIRE:
   - 40..55   ch_lobby quality 200 text "COAT CHECK: THEY'RE ALL UPSTAIRS NOW."
+  - 95..115  ch_lobby quality 190 text "DOORMAN: NO PRESS PAST THE STAIR. NOBODY."
   - 150..180 ch_suite quality 170 elem intro_tape text "ROAN: MEET THE MAN WHO ~SIGNS~ NOW." alt "PAYS"
+  - 210..235 ch_suite quality 190 text "ROAN: THE ROOM IS YOURS AFTER TONIGHT."
+  - 250..270 ch_head  quality 210 elem toast_tape text "CROFT: TO THE MEN WHO KEPT THE '68 REEL."
+  - 270..295 ch_lobby quality 190 text "CROFT: THE ARRANGEMENTS DO NOT CHANGE."
 
 # --- Events -----------------------------------------------------------------
 EVENTS:
-  - at 40s:                           radio "Two hundred guests, cameras on the service floor. Work off-camera."
-  - at 145s:                          radio "Roan's introducing the successor in the suite. Face and tape."
+  - at 20s:                           radio "Two hundred guests. Stay off the service floor cameras."
+  - at 70s:                           radio "They're setting the head table. Plant C1 there for the toast."
+  - at 125s:                          radio "Roan's introducing the successor in the suite. Face and tape."
+  - at 180s:                          radio "That's the man who signs now. Malec is a name on old paper."
+  - at 240s:                          radio "Glasses up. Ten seconds to the toast on C1."
+  - at 300s:                          radio "Cars are pulling up. The party's nearly over."
+  - at 330s:                          radio "Last of them are leaving. Walk out like you were invited."
   - if alarm > 60:                    radio "That's an incident. Malec's lawyers just got their opening."
 
 # --- Radio / dialogue bank --------------------------------------------------
@@ -100,6 +116,6 @@ TUNING:
   rookie_stats:        nerve 170 obedience 170 instinct 170 stealth 170 search 160 street_sense 160 trust 175
   civ_harm_threshold:  0          # zero acceptable incidents
   intended_route:      "lobby -> ballroom (plant the head table) -> service corridors (walk, don't work) -> suite (photo + tape, off-camera) -> X, clean"
-  par_time:            360s
+  par_time:            300s
 
 END

@@ -28,11 +28,17 @@ W = H = 32
 BLACK, DK1, DK2, TEAL, MID, LGT = 0, 1, 2, 3, 4, 5
 GRN_D, GRN, GRN_L = 6, 7, 8
 SKIN_SH, SKIN = 9, 10
-RED_D, RED, BROWN, STEEL, PALE = 11, 12, 13, 14, 15
+RED_D, RED, BROWN, SKIN_HI, PALE = 11, 12, 13, 14, 15
 
-# skin ramp, lit -> dark (rim highlight, warm base, shadow, core shadow)
-RAMP = [PALE, SKIN, SKIN_SH, BROWN]
-DARKEN = {PALE: SKIN, SKIN: SKIN_SH, SKIN_SH: BROWN, BROWN: BROWN}
+# Skin ramp, lit -> dark.  The top step used to be PALE (0xabc) - a COLD
+# blue-white sitting directly above warm tan (0xa72): hue reversed, blue +10.
+# Ordered dithering cannot blend across a gap like that, so every cheek came
+# out as speckled static rather than modelled form.  Slot 14 now carries a
+# warm highlight (0xd95) and the ramp runs warm all the way down, so the
+# dither actually reads as a lit face.  PALE stays for eyes and collar.
+RAMP = [SKIN_HI, SKIN, SKIN_SH, BROWN]
+DARKEN = {PALE: SKIN_HI, SKIN_HI: SKIN, SKIN: SKIN_SH,
+          SKIN_SH: BROWN, BROWN: BROWN}
 
 CX, CY = 16, 15                  # head centre
 
@@ -284,7 +290,7 @@ def hair_slick(g, c):
     for y in range(9, 13):
         px(g, 8, y, c); px(g, 23, y, c)
     for x in (10, 13, 17, 20):
-        px(g, x, 6, STEEL)                         # pomade sheen
+        px(g, x, 6, SKIN_HI)                         # pomade sheen
 
 
 def head_bald(g):
@@ -405,9 +411,9 @@ SPECS = [
     dict(lineup=True, hat="bald", coat=(SKIN_SH, BROWN, DK1), tie=DK1,
          brows="frown", nomouth=True, extras=("moustache",)),          # 6 bald 'tache
     dict(lineup=True, heavy=True, hat="cap", hatc=TEAL,
-         coat=(STEEL, TEAL, DK2), brows="flat", mouth="grim"),         # 7 the muscle
+         coat=(SKIN_HI, TEAL, DK2), brows="flat", mouth="grim"),         # 7 the muscle
     dict(lineup=True, hat="slick", hatc=DK1,
-         coat=(PALE, STEEL, TEAL), tie=RED_D, brows="low",
+         coat=(PALE, SKIN_HI, TEAL), tie=RED_D, brows="low",
          eyes="narrow", mouth="smirk", extras=("scar",)),              # 8 slick scar
     dict(lineup=True, hat="derby", hatc=BROWN,
          coat=(SKIN_SH, BROWN, DK1), tie=DK1, brows="flat",

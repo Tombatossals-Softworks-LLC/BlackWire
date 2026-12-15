@@ -16,6 +16,7 @@ static u8  s_heat;
 static u8  s_made;         /* a HOLD/RELOCATE choice is pending             */
 static u8  s_rearm;        /* heat must reach this before the next "made"   */
 static u16 s_blackout;     /* ticks of blackout remaining (0 = console up)  */
+static u16 s_hold_ticks;     /* a hold at the heat ceiling buys time */
 static u16 s_ambient;      /* sub-second accumulator for the parked baseline */
 
 void vanheat_reset(void)
@@ -24,6 +25,7 @@ void vanheat_reset(void)
     s_made = 0;
     s_rearm = VANHEAT_MADE_AT;
     s_blackout = 0;
+    s_hold_ticks = 0;
     s_ambient = 0;
 }
 
@@ -80,6 +82,7 @@ void vanheat_step(void)
         vanheat_add(1);
     }
 
+    if (s_hold_ticks) { s_hold_ticks--; return; }
     if (s_heat >= s_rearm && s_heat >= VANHEAT_MADE_AT) {
         vanheat_make();
     }
@@ -93,6 +96,7 @@ void vanheat_hold(void)
     s_made = 0;
     /* Coverage kept, but they keep watching and the heat keeps its climb.
      * Re-arm a little higher so the choice does not machine-gun. */
+    if (s_heat > METER_MAX - VANHEAT_REARM) s_hold_ticks = 15 * TICKS_PER_SEC;
     s_rearm = (u8)BW_MIN(METER_MAX, (int)s_heat + VANHEAT_REARM);
     bw_log("Holding position. Keep it tight.");
 }

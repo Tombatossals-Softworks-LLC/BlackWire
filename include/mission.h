@@ -21,6 +21,13 @@
  */
 int mission_load(const char *id);
 
+#ifdef TARGET_HOST
+/* Parse a BWAD straight from memory - the malformed-container test drives
+ * truncated and count-inflated blobs through the real loader without having
+ * to write them to disk first. */
+int mission_parse_blob(const u8 *buf, long n);
+#endif
+
 /*
  * mission_unload - release per-mission resources (chip buffers, MOD, SFX bank)
  * so the next mission can stream cleanly.
@@ -40,7 +47,7 @@ void frontend_audio_bind(void);
  * frontend_art_load - load the baked full-screen backdrops (splash.bwimg boot
  * card, brief.bwimg briefing folder) once at boot and bind each to its static
  * screen.  A missing or malformed file leaves that screen on its procedural
- * paint.  Host reads build/*.bwimg; Amiga reads them from the ADF root.
+ * paint.  Host reads them from build/; Amiga reads them from the ADF root.
  */
 void frontend_art_load(void);
 
@@ -92,6 +99,9 @@ void campaign_reset(void);
  * campaign_load - read the save file into g_campaign.  Returns TRUE on a valid
  * save; on any failure it resets to a fresh campaign and returns FALSE.
  */
+#ifdef TARGET_HOST
+void campaign_use_test_save(void);
+#endif
 int campaign_load(void);
 
 /*

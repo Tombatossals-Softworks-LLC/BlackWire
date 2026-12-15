@@ -17,6 +17,11 @@
  */
 void evidence_init(void);
 
+/* Physical evidence is tied to one map square, even for two files in one room. */
+Evidence *evidence_at(int tx, int ty);
+Evidence *evidence_take(Evidence *e, u8 source_actor, u8 chain_valid);
+void evidence_clear_tile(int tx, int ty);
+
 /*
  * evidence_get - pointer to evidence record 'id', or NULL if invalid.
  */

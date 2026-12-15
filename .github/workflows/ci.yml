@@ -1,0 +1,134 @@
+# =============================================================================
+# BLACK WIRE - continuous integration
+#
+# Three gates, cheapest first, so a broken build tells you in under a minute:
+#
+#   build-and-test   the portable engine compiles clean and the deterministic
+#                    self-test plus the winnability smoke-test both pass.
+#                    `make test` builds the mission BWADs first: the bake-parity
+#                    and malformed-container checks load a real one.
+#   strict-c89       the same sources under -std=c89 -pedantic, warnings as
+#                    errors.  The Amiga target is vbcc/C89; this catches the
+#                    dialect drift that host gcc would happily let through.
+#   assets           every procedural generator runs and produces the byte-for
+#                    -byte identical asset it produced last time.  The art is
+#                    code, so it belongs under CI like any other code.
+#
+# The Amiga cross-build is deliberately NOT here: vbcc has to be built from
+# source (~10 min, see tools/setup-amiga-toolchain.sh) and caching it reliably
+# is more CI machinery than it earns.  strict-c89 covers the dialect risk,
+# which is what actually breaks that build in practice.
+# =============================================================================
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build + self-test + winnability
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build host engine
+        run: make host
+
+      - name: Self-test and winnability smoke-test
+        run: make test
+
+  strict-c89:
+    name: strict C89 (the Amiga dialect)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # -pedantic-errors, not -pedantic: a warning that nobody reads is not a
+      # gate.  vbcc rejects mixed declarations and code, so gcc must too.
+      - name: Compile with -std=c89 -pedantic-errors
+        run: |
+          cc -std=c89 -pedantic-errors -Wall -Wextra -Werror \
+             -DTARGET_HOST -Iinclude -fsyntax-only src/*.c
+
+  sanitizers:
+    name: address + undefined behaviour
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build assets (the malformed-container test needs a real BWAD)
+        run: make missions
+
+      # The engine parses its content from a floppy image, so the loader is the
+      # part most worth pointing a sanitiser at - the self-test drives truncated
+      # and count-inflated BWADs through it on purpose.
+      - name: Build instrumented
+        run: |
+          cc -std=c89 -O1 -g -fsanitize=address,undefined \
+             -fno-omit-frame-pointer -DTARGET_HOST -Iinclude \
+             src/*.c -o build/bw_asan
+
+      - name: Self-test under ASan/UBSan
+        run: ./build/bw_asan selftest
+
+      - name: Screen harnesses under ASan/UBSan
+        run: |
+          for m in club records action bench debrief title campaign \
+                   caseboard perfvan quiet fundraiser; do
+            echo "--- $m"
+            ./build/bw_asan "$m" > /dev/null
+          done
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+          ASAN_OPTIONS: abort_on_error=1
+
+  assets:
+    name: procedural assets are reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Generators are pure functions of their source: same input, same bytes.
+      # Run them twice and compare, so a stray Date/random sneaking into a tool
+      # is caught the day it lands rather than the day a disk stops matching.
+      - name: Generate assets
+        run: make missions
+
+      - name: Checksum
+        run: |
+          find build -type f \
+            \( -name '*.bwtiles' -o -name '*.bwsprites' -o -name '*.bwport' \
+               -o -name '*.bank'  -o -name '*.mod'      -o -name '*.bwad' \) \
+            | sort | xargs sha256sum > /tmp/pass1.sha
+
+      - name: Regenerate from scratch and compare
+        run: |
+          make clean
+          make missions
+          find build -type f \
+            \( -name '*.bwtiles' -o -name '*.bwsprites' -o -name '*.bwport' \
+               -o -name '*.bank'  -o -name '*.mod'      -o -name '*.bwad' \) \
+            | sort | xargs sha256sum > /tmp/pass2.sha
+          diff -u /tmp/pass1.sha /tmp/pass2.sha \
+            || { echo "::error::asset generation is not reproducible"; exit 1; }

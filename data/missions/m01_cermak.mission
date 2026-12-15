@@ -10,11 +10,16 @@
 
 MISSION_ID:  M01_CERMAK_WAREHOUSE
 TITLE:       Warehouse on Cermak
+INTEL_1:     A DOCKHAND NEVER CLOCKED OUT.
+INTEL_2:     BUG THE NE OFFICE. GET HIS FACE.
 MAP:         cermak_warehouse_01
 TILESET:     industrial_a
 MOD:         bw_tension_01
-TIME_LIMIT:  1620           # 27:00 - story mission, exploration-heavy
-TAPE_SECONDS: 360           # 6:00 of tape against a 27:00 night - ration it
+TIME_LIMIT:  540            # 9:00 - was 1620 (27:00) with content only from
+                            # 300s to 700s: a seven-minute stretch where the
+                            # correct play was to press nothing.  See the
+                            # pacing gate in tools/bwmission.py.
+TAPE_SECONDS: 150           # 2:30 of tape against a 9:00 night - ration it
 SEED:        0x4F2A
 
 # --- Rooms ------------------------------------------------------------------
@@ -31,26 +36,26 @@ ROOMS:
 # rookie placed by tile; guards/civilian bound to a route; suspect to a tile.
 ACTORS:
   - rookie_agent     at 2,18    dir N
-  - guard_01         route patrol_main      vision 5 arc WIDE   hearing 3
-  - guard_02         route patrol_office    vision 5 arc WIDE   hearing 3
+  - guard_01         route patrol_main      vision 4 arc WIDE   hearing 3
+  - guard_02         route patrol_office    vision 3 arc NARROW hearing 2
   - suspect_malone   at 27,3    state IDLE   vision 4 arc NARROW
   - civilian_dock    route patrol_dock      vision 3 arc WIDE
 
 # --- Patrol routes ----------------------------------------------------------
 # Waypoint lists (tile x,y).  The compiler verifies each segment is walkable.
 ROUTES:
-  patrol_main:    loop      9,2   18,2   18,13   9,13
-  patrol_office:  loop      22,2  29,2   29,6    22,6
+  patrol_main:    loop      9,9   18,9   18,13   9,13
+  patrol_office:  loop      22,6  26,6   26,7    22,7
   patrol_dock:    pingpong  10,18 28,18
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - PLANT_BUG  room_office         required
-  - RECORD     audio_evidence_01   required    # the fixtures sentence, on tape
-  - PHOTO      suspect_malone      required
-  - EXTRACT    rookie_agent        required
-  - RECORD     audio_evidence_02   optional    # the dock-four route, on tape
-  - COLLECT    cash_ledger         optional
+  - PLANT_BUG  room_office         required "BUG NE OFFICE"
+  - RECORD     audio_evidence_01   required "C1 TUESDAY DEAL"    # the fixtures sentence, on tape
+  - PHOTO      suspect_malone      required "PHOTO MALONE"
+  - EXTRACT    rookie_agent        required "EXIT AT DOCK"
+  - RECORD     audio_evidence_02   optional "C1 DOCK ROUTE"    # the dock-four route, on tape
+  - COLLECT    cash_ledger         optional "CASH LEDGER"
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -79,21 +84,32 @@ EVIDENCE:
 
 # --- Wire console -------------------------------------------------------------
 # One channel: the office bug (armed by PLANT_BUG).  The meet happens on its
-# own schedule; only what the player RECORDS becomes evidence.  Six minutes of
+# own schedule; only what the player RECORDS becomes evidence.  Two and a half minutes of
 # tape will NOT survive being left rolling from the start - that is the lesson.
 CHANNELS:
   - ch_office  BUG  room room_office
 
 WIRE:
-  - 360..380 ch_office quality 210 text "MALONE: SIT. YOU'RE LATE."
-  - 420..450 ch_office quality 200 text "COURIER: RAIN HELD ME. COUNT IT."
-  - 500..540 ch_office quality 140 elem audio_evidence_01 text "MALONE: THE ~FIXTURES~ MOVE TUESDAY NIGHT." alt "FIGURES"
-  - 590..630 ch_office quality 210 elem audio_evidence_02 text "COURIER: DOCK FOUR. THE ~CICERO~ TRUCK."
-  - 680..700 ch_office quality 160 text "MALONE: FORGET THE RAIL YARD. GO."
+  - 145..165 ch_office quality 210 text "MALONE: SIT. YOU'RE LATE."
+  - 205..230 ch_office quality 200 text "COURIER: HIS WIFE CALLED AGAIN."
+  - 265..300 ch_office quality 140 elem audio_evidence_01 text "MALONE: THE ~FIXTURES~ MOVE TUESDAY NIGHT." alt "FIGURES"
+  - 325..360 ch_office quality 210 elem audio_evidence_02 text "COURIER: DOCK FOUR. THE ~CICERO~ TRUCK."
+  - 385..405 ch_office quality 160 text "MALONE: TELL HER HE QUIT."
 
 # --- Events -----------------------------------------------------------------
+# The van keeps talking in the gaps between wire lines, so neither stream is
+# ever quiet for more than thirty seconds (the pacing gate enforces it).  On
+# the first mission the radio also carries the teaching.
 EVENTS:
-  - at 300s:                          radio "Truck at the dock. More bodies inbound."
+  - at 25s:                           radio "West wall. Keep to the shadows and move."
+  - at 55s:                           radio "Two patrols. Main floor and office corridor."
+  - at 85s:                           radio "Office in the far corner. Plant the bug inside."
+  - at 115s:                          radio "Truck at the dock. More bodies inbound - count them for me."
+  - at 175s:                          radio "That's Malone. His dockhand's card is still in the clock."
+  - at 235s:                          radio "Truck leaves Tuesday. Roll C1 when Malone names the cargo."
+  - at 295s:                          radio "Fixtures. Funny how a shipping list can sound like a threat."
+  - at 355s:                          radio "Dock four. Note it even if the tape didn't catch it."
+  - at 415s:                          radio "They're leaving. Get out before the lights come on."
   - if alarm > 60:                    radio "They made something. Watch the exits."
   - if alarm > 60:                    corrupt_police_arrive after 90s
   - if objective PLANT_BUG:           radio "Bug's live. Keep him talking."
@@ -101,7 +117,7 @@ EVENTS:
 # --- Radio / dialogue bank --------------------------------------------------
 # Referenced by id from events and engine cues; see doc section "Dialogue".
 DIALOGUE:
-  intro:        "Comms check. Rookie, you read me?"
+  intro:        "Nest to Sparrow. Find our missing man."
   bug_done:     "Bug's live. I can hear them breathing."
   photo_done:   "Got the shot. Faces and all."
   suspect_move: "Malone's up. He knows something's wrong."
@@ -122,6 +138,6 @@ TUNING:
   legal_heat_dismiss:  100        # win downgraded to PARTIAL above this
   civ_harm_threshold:  0          # any civilian harmed -> case weakened
   intended_route:      "west shadow -> main (cover) -> office bug+photo -> east aisle -> dock -> X"
-  par_time:            420s       # a careful, clean run
+  par_time:            380s       # a careful, clean run
 
 END

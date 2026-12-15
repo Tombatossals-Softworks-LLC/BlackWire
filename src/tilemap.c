@@ -9,8 +9,13 @@
 #include "door.h"
 #include "renderer.h"     /* render_radar_invalidate on first-time reveals */
 
+/* Sight blockers are static. Keep the previous footprint so standing still
+ * costs no ray casts, and a remote SHADOW reveal cannot leave live islands. */
+static int s_eye_x, s_eye_y, s_eye_radius = -1;
+
 void tilemap_init(void)
 {
+    s_eye_radius = -1;
     g_game.map_w = 0;
     g_game.map_h = 0;
     g_game.cam_tx = 0;
@@ -21,6 +26,12 @@ void tilemap_init(void)
 
 void tilemap_set(MapCell *cells, u8 w, u8 h)
 {
+    /* Clamp to the backing grid: every cell lookup indexes g_game.map as
+     * ty*map_w+tx against a fixed MAP_MAX_CELLS array, so a larger size here
+     * is an out-of-bounds read (and, on load, an out-of-bounds write). */
+    if (w > MAP_MAX_W) w = MAP_MAX_W;
+    if (h > MAP_MAX_H) h = MAP_MAX_H;
+    s_eye_radius = -1;
     g_game.map = cells;
     g_game.map_w = w;
     g_game.map_h = h;
@@ -93,7 +104,7 @@ int tilemap_los(int ax, int ay, int bx, int by)
             }
         }
         {
-            int e2 = err << 1;
+            int e2 = err * 2;
             if (e2 >= dy) { err += dy; x += sx; }
             if (e2 <= dx) { err += dx; y += sy; }
         }
@@ -103,18 +114,16 @@ int tilemap_los(int ax, int ay, int bx, int by)
 void tilemap_reveal(int cx, int cy, int radius)
 {
     int x, y;
-    int x0 = cx - radius - 1, x1 = cx + radius + 1;
-    int y0 = cy - radius - 1, y1 = cy + radius + 1;
-
-    /* Pass 1: decay any currently-live cells in the working window to DIM. */
-    for (y = y0; y <= y1; ++y) {
-        for (x = x0; x <= x1; ++x) {
+    if (s_eye_radius == radius && cx == s_eye_x && cy == s_eye_y) return;
+    for (y = s_eye_y - s_eye_radius; y <= s_eye_y + s_eye_radius; ++y) {
+        for (x = s_eye_x - s_eye_radius; x <= s_eye_x + s_eye_radius; ++x) {
             MapCell *c = tilemap_cell(x, y);
-            if (c != NULL && c->fog == FOG_LIVE) {
-                c->fog = FOG_DIM;
-            }
+            if (c != NULL && c->fog == FOG_LIVE) c->fog = FOG_DIM;
         }
     }
+    s_eye_x = cx;
+    s_eye_y = cy;
+    s_eye_radius = radius;
     /* Pass 2: light cells within the radius that have clear LOS to (cx,cy). */
     for (y = cy - radius; y <= cy + radius; ++y) {
         for (x = cx - radius; x <= cx + radius; ++x) {
@@ -180,6 +189,38 @@ u8 room_at(int tx, int ty)
 {
     MapCell *c = tilemap_cell(tx, ty);
     return c ? c->room : ID_NONE;
+}
+
+/* Find the doorway that links room 'a' to room 'b': a TF_DOOR tile on a's
+ * edge whose far side lies in b.  The room graph knows rooms are connected;
+ * this is where the agent must actually WALK to get between them.  Scans only
+ * a's bounding box plus a one-tile border, so it is cheap enough to run on a
+ * room change.  Returns TRUE and fills (tx,ty) if a link was found. */
+int room_link_tile(u8 a, u8 b, u8 *tx, u8 *ty)
+{
+    Room *ra;
+    int x, y, x0, y0, x1, y1;
+    if (a >= MAX_ROOMS || b >= MAX_ROOMS || tx == NULL || ty == NULL) {
+        return FALSE;
+    }
+    ra = &g_game.rooms[a];
+    x0 = (int)ra->x - 1;  y0 = (int)ra->y - 1;
+    x1 = (int)ra->x + (int)ra->w;  y1 = (int)ra->y + (int)ra->h;
+    for (y = y0; y <= y1; ++y) {
+        for (x = x0; x <= x1; ++x) {
+            MapCell *c = tilemap_cell(x, y);
+            if (c == NULL || !(c->flags & TF_DOOR)) continue;
+            /* A door sits between two rooms: accept it when one of its four
+             * neighbours is in b (and it is on a's edge or inside a). */
+            if (room_at(x + 1, y) == b || room_at(x - 1, y) == b ||
+                room_at(x, y + 1) == b || room_at(x, y - 1) == b ||
+                c->room == b) {
+                *tx = (u8)x; *ty = (u8)y;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 u8 room_path_first(u8 from_room, u8 to_room)

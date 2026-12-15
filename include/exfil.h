@@ -17,6 +17,8 @@ void exfil_reset(void);
 
 /* exfil_carrying - non-zero while the agent is hauling the object. */
 int  exfil_carrying(void);
+void exfil_request(void); /* at X after RETREAT or direct fire */
+void exfil_step(void);    /* finish a pending escort extraction */
 
 /*
  * exfil_try_pickup - if an uncollected EV_REEL sits in the agent's room and he

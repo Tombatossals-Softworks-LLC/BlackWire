@@ -36,6 +36,9 @@ typedef enum {
     SFX_LOCKPICK,         /* working a locked door: a tension scrape, no click */
     SFX_WEDGE,            /* a door kicked/wedged shut - a dull wooden knock   */
     SFX_MURMUR,           /* the wire's murmur bed (bug audio / the Bench)     */
+    SFX_ROLL, SFX_STOP,   /* cassette transport, distinct engage/release */
+    SFX_CARRIER,          /* new speech on any live channel */
+    SFX_SWEEP,            /* urgent two-pulse sweep warning */
     SFX_COUNT
 } SfxId;
 

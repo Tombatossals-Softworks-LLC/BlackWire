@@ -28,11 +28,22 @@ void command_issue(u8 cmd, int tx, int ty);
 void command_step(void);
 
 /*
+ * command_route_reset - forget the current MOVE route (the doorway waypoint
+ * and the no-progress timer).  Called when a new order is issued and when a
+ * mission starts.
+ */
+void command_route_reset(void);
+
+/*
  * command_available - TRUE if 'cmd' is selectable in the current context (e.g.
  * PLANT_BUG only with a bug in hand and inside an office; PHOTO only with LOS
  * to a subject).  Drives menu greying.
  */
 int command_available(u8 cmd);
+/* Pass a filed flag to include a previously photographed face in the viewfinder. */
+Actor *command_photo_subject(int tx, int ty, int *filed);
+u8 command_quick(int tx, int ty);
+u8 command_progress(void);   /* 0..48 pixels, no division for untimed orders */
 
 /*
  * command_name - short display label for a command (for the menu and log).

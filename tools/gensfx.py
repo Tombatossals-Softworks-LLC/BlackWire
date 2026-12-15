@@ -223,6 +223,13 @@ def build_samples():
         cat(dtone(150, 0.06, 100, 0.15, h2=0.5, drop=0.2),
             dtone(95, 0.08, 85, 0.18)),                      # WEDGE (dull wooden knock)
         murmur(0.55),                                        # MURMUR (indistinct voice bed)
+        cat(tick(.009, 78, 43), bytes(70), tick(.014, 90, 47),
+            mix(sweep(74, 146, .085, 35), noise(.045, 16, 49))),  # ROLL
+        cat(expenv(sweep(150, 62, .06, 44)), tick(.016, 85, 51, .3)),  # STOP
+        cat(tick(.009, 45, 53), dtone(880, .075, 56, .35, h2=.18),
+            dtone(1175, .114, 55, .3, h2=.22)),             # CARRIER
+        cat(dtone(740, .10, 76, .45, h2=.3), bytes(220),
+            dtone(554, .16, 76, .48, h2=.3)),               # SWEEP
     ]
 
 

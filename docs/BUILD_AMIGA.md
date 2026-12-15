@@ -4,15 +4,10 @@ This is the **verified, reproducible** cross-build recipe. Following it produces
 a real AmigaOS hunk executable and a bootable ADF from a plain Linux host — no
 Amiga hardware required to *build*.
 
-> **Status:** the Amiga target **compiles (0 errors), links to a valid hunk
-> executable, and packages into a bootable 880 KB ADF.** The **renderer is
-> real** — a shared portable *planar* rasterizer (4-bitplane draws) with a real
-> copper display, double buffering, and OS view takeover on Amiga; the same
-> code runs on the host and is verified pixel-for-pixel via PNG. What this
-> repo's CI host cannot do is *run* the disk: that needs a Kickstart ROM
-> (copyrighted, user-supplied) in FS-UAE/WinUAE. Remaining Amiga-only work:
-> drop in ptplayer for audio, and swap the CPU planar fills for blitter ops
-> (an optimisation — the tile path is already word-copy fast).
+> The V18 release contains the 68000 executable, ten operations, both
+> ProTracker modules, effects and artwork on one bootable 880 KiB disk.
+> It has been booted under PAL A500 emulation with Kickstart 3.1.
+> The host tests run without a ROM.
 
 ---
 
@@ -45,7 +40,7 @@ export PATH="$VBCC/bin:$PATH"
 ## 2. Build
 
 ```sh
-make amiga        # -> build/blackwire   (AmigaOS hunk executable, ~29 KB)
+make amiga        # -> build/blackwire   (AmigaOS hunk executable, about 150 KiB)
 make adf          # -> build/blackwire.adf (bootable; needs: pip install amitools)
 ```
 
@@ -65,8 +60,7 @@ xdftool build/blackwire.adf list
 ## 3. Run (needs your own Kickstart)
 
 1. Install **FS-UAE** (or WinUAE).
-2. Provide a **Kickstart 1.3/2.0/3.x ROM** — this is copyrighted; dump it from
-   your own machine or buy Amiga Forever. It is *not* included here.
+2. Use a Kickstart 3.1 ROM you own to match the tested configuration.
 3. Configure an **A500, 1 MB (512 chip + 512 slow)**, and mount
    `build/blackwire.adf` in DF0:.
 4. Boot. AmigaDOS runs the startup-sequence and launches the game.

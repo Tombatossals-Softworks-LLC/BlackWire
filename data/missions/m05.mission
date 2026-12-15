@@ -13,11 +13,13 @@
 
 MISSION_ID:  M05_KEDZIE_EXCHANGE
 TITLE:       The Kedzie Exchange
+INTEL_1:     FOUR MEN CUT THE CITY IN FOUR.
+INTEL_2:     THE SWEEP WILL COST YOU A VOICE.
 MAP:         m05_kedzie
-TILESET:     industrial_a
+TILESET:     exchange
 MOD:         bw_tension_01
-TIME_LIMIT:  720            # 12:00 - a long, patient summit
-TAPE_SECONDS: 240           # 4:00 - four channels, one reel
+TIME_LIMIT:  360            # 6:00 - was 720 with the last beat at 205s
+TAPE_SECONDS: 150           # 2:30 - four channels, one reel
 SEED:        0x05E9
 
 # --- Rooms ------------------------------------------------------------------
@@ -50,12 +52,12 @@ ROUTES:
 # tape is graded - two usable elements make the counts, but none of it is a hard
 # fail (doc 05: a thin summit just makes the case hurt).
 OBJECTIVES:
-  - PHOTO    suspect_boss     required     # both-sides-in-one-frame (the WHO)
-  - EXTRACT  rookie_agent     required
-  - RECORD   allocation_tape  optional     # the split - the spine of counts 2-4
-  - RECORD   office_cut       optional     # Muran's skim, on the office bug
-  - RECORD   alley_seal       optional     # the sign-off, on the alley bug
-  - PHOTO    suspect_muran    optional     # Muran at the cash drawer (hidden)
+  - PHOTO    suspect_boss     required "PHOTO THE BOSS"     # both-sides-in-one-frame (the WHO)
+  - EXTRACT  rookie_agent     required "EXIT EXCHANGE"
+  - RECORD   allocation_tape  optional "C2 THE SPLIT"     # the split - the spine of counts 2-4
+  - RECORD   office_cut       optional "C3 MURAN'S CUT"     # Muran's skim, on the office bug
+  - RECORD   alley_seal       optional "C4 SIGN-OFF"     # the sign-off, on the alley bug
+  - PHOTO    suspect_muran    optional "PHOTO MURAN"     # Muran at the cash drawer (hidden)
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -102,9 +104,15 @@ WIRE:
 # carrying the allocation.  Its warning gives you seconds to press D and go dark
 # on CH-2, or ride it out and lose the bug (and take the heat).
 EVENTS:
-  - at 40s:                           radio "Four channels, one pair of ears. Work them."
+  - at 20s:                           radio "Four channels, one pair of ears. Work them."
+  - at 70s:                           radio "Front's locked. Nobody leaves for a while."
+  - at 95s:                           radio "They're seating by rank. Watch who takes the head of the table."
   - at 116s:                          sweep room_table 52
   - at 118s:                          radio "They're sweeping the table - and that's your best line."
+  - at 150s:                          radio "Kedzie, four ways. That's how they split the city."
+  - at 235s:                          radio "Muran takes his cut before the others see a cent."
+  - at 260s:                          radio "Alley door. Somebody's being walked out the quiet way."
+  - at 280s:                          radio "It's breaking up. Off the block before the cars move."
   - if alarm > 60:                    radio "Floor's tightening. Don't give them a second reason."
 
 # --- Radio / dialogue bank --------------------------------------------------
@@ -120,6 +128,6 @@ TUNING:
   rookie_stats:        nerve 150 obedience 160 instinct 160 stealth 150 search 150 street_sense 150 trust 170
   civ_harm_threshold:  1
   intended_route:      "lobby -> alley -> table (frame the summit) -> juggle 4 channels, go dark for the sweep -> office (Muran) -> X"
-  par_time:            420s
+  par_time:            260s
 
 END
