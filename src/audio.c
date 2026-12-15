@@ -208,7 +208,8 @@ void audio_sfx(u8 sfx_id)
     s_last_sfx = sfx_id;
     s_sfx_total++;
 #ifdef BW_PT
-    if (s_sfx_bank != NULL && sfx_id < s_sfx_bank[0]) {
+    if (s_sfx_bank != NULL && s_sfx_bank_len >= 2 + (sfx_id + 1) * 8 &&
+        sfx_id < s_sfx_bank[0]) {
         /* SFX bank layout (docs/FILE_FORMATS.md section 13): count, pad, then a
          * table of {offset:4, len:2, rate:2}, then PCM. */
         const u8 *tbl = s_sfx_bank + 2 + (u16)sfx_id * 8;
@@ -217,13 +218,25 @@ void audio_sfx(u8 sfx_id)
         UWORD len = (UWORD)(((UWORD)tbl[4] << 8) | tbl[5]);
         UWORD rate = (UWORD)(((UWORD)tbl[6] << 8) | tbl[7]);
         struct SfxStructure fx;
+        if ((off & 1) || len < 2 || off > s_sfx_bank_len ||
+            len > s_sfx_bank_len - off) return;
         fx.sfx_ptr = (APTR)(s_sfx_bank + off);
         fx.sfx_len = (UWORD)(len >> 1);        /* bytes -> words */
         fx.sfx_per = rate ? rate : SFX_DEF_PER;
-        fx.sfx_vol = SFX_DEF_VOL;
+        fx.sfx_vol = sfx_id == SFX_UI_MOVE ? 28 :
+                     sfx_id == SFX_FOOTSTEP ? 44 : SFX_DEF_VOL;
         fx.sfx_cha = -1;                        /* let ptplayer pick a channel */
-        fx.sfx_pri = 1;
+        fx.sfx_pri = (sfx_id == SFX_UI_MOVE || sfx_id == SFX_FOOTSTEP) ? 1 :
+                     (sfx_id == SFX_SWEEP || sfx_id == SFX_ALARM ||
+                      sfx_id == SFX_OBJECTIVE || sfx_id == SFX_SPOTTED) ? 5 :
+                     (sfx_id == SFX_CARRIER || sfx_id == SFX_TAPE_REWIND) ? 4 : 2;
+#ifdef BW_DIAG
+        { extern void render_diag_mark(u8 m); render_diag_mark(0x70); }
+#endif
         mt_playfx(&custom, &fx);
+#ifdef BW_DIAG
+        { extern void render_diag_mark(u8 m); render_diag_mark(0x71); }
+#endif
     }
 #endif
 }

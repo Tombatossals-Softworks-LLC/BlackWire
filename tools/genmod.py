@@ -139,9 +139,58 @@ def hiss(nbytes=1024):
         out[i] = s8(prev * 0.5)
     return out, 0, nbytes // 2
 
+def synbass(nbytes=3200):
+    """80s synth bass: a soft-clipped saw + sine fundamental, 32-sample cycle,
+    with a baked filter sweep (the 2nd partial dies first) and a long decay.
+    The DX/Juno colour under the blues walk - C-1 sounds ~110 Hz."""
+    out = bytearray(nbytes)
+    L = 32.0
+    for i in range(nbytes):
+        t = i / 4655.0                   # seconds when played around D-1
+        ph = (i % 32) / L
+        saw = 2.0 * ph - 1.0
+        v = (0.55 * saw * math.exp(-t * 2.2)          # buzzy edge, swept away
+             + 0.75 * math.sin(2 * math.pi * ph)       # round fundamental
+             + 0.20 * math.sin(4 * math.pi * ph) * math.exp(-t * 5.0))
+        v = max(-1.0, min(1.0, v)) * math.exp(-t * 1.7)
+        out[i] = s8(v * 112)
+    return out, 0, 1                     # one-shot
+
+def snare(nbytes=900):
+    """Drum-machine snare: a 185 Hz body knock under high-passed noise,
+    both decaying fast - the dry 80s backbeat, kept soft-edged for Paula."""
+    rnd = _lcg(0x5A2E)
+    out = bytearray(nbytes)
+    prev = 0.0
+    for i in range(nbytes):
+        t = i / 8000.0
+        n = ((rnd() & 0xFF) - 128) / 128.0
+        hp = (n - prev * 0.55) * math.exp(-i / (nbytes * 0.30))
+        prev = n
+        body = math.sin(2 * math.pi * 185 * t) * math.exp(-t * 55.0)
+        out[i] = s8((hp * 0.62 + body * 0.6) * 108)
+    return out, 0, 1                     # one-shot
+
+def squarelead(nbytes=4400):
+    """80s square lead for the blues licks: 45% duty pulse, a late baked
+    vibrato, medium decay.  32-sample cycle; capped at A2 by the songs."""
+    out = bytearray(nbytes)
+    for i in range(nbytes):
+        t = i / 8287.0                   # seconds when played at C-2
+        ph = (i % 32) / 32.0
+        duty = 0.45 + 0.03 * math.sin(2 * math.pi * 0.7 * t)
+        sq = 1.0 if ph < duty else -1.0
+        vib = 1.0 + 0.010 * math.sin(2 * math.pi * 5.5 * t) * min(1.0, t * 2.5)
+        v = sq * math.exp(-t * 2.6) * vib
+        # one soft-clip pass rounds the corners Paula would otherwise spit
+        v = math.tanh(v * 1.4) / math.tanh(1.4)
+        out[i] = s8(v * 96)
+    return out, 0, 1                     # one-shot
+
 
 # sample numbers (1-based in patterns)
 S_PLUCK, S_KICK, S_PAD, S_HISS, S_EP, S_BRUSH, S_CRACKLE = 1, 2, 3, 4, 5, 6, 7
+S_SYNBASS, S_SNARE, S_LEAD = 8, 9, 10
 
 def build_instruments():
     pl, plo, pll = pluck()
@@ -151,6 +200,9 @@ def build_instruments():
     ep, epo, epl = epiano()
     br, bro, brl = brush()
     cr, cro, crl = crackle()
+    sb, sbo, sbl = synbass()
+    sn, sno, snl = snare()
+    ld, ldo, ldl = squarelead()
     bank = [
         ("pluckbass", pl, plo, pll, 48),
         ("kick",      kk, kko, kkl, 48),
@@ -159,6 +211,9 @@ def build_instruments():
         ("epiano",    ep, epo, epl, 40),
         ("brush",     br, bro, brl, 20),
         ("crackle",   cr, cro, crl, 14),
+        ("synbass",   sb, sbo, sbl, 52),
+        ("snare",     sn, sno, snl, 40),
+        ("squarelead",ld, ldo, ldl, 36),
     ]
     # Paula has no "stop": when a one-shot sample (repeat length 1 word) plays
     # through, the channel LOOPS ITS FIRST WORD FOREVER.  If that word isn't
@@ -182,76 +237,125 @@ def put(p, row, ch, sample, note, eff=0, param=0):
 
 
 # =============================================================================
-# THE MENU BED - "bw_menu_01": slow noir in D minor, ~94 BPM (speed 8).
-# ch0 plucked bass / ch1 e-piano (arp chords + vibrato answers) /
-# ch2 brushed ticks / ch3 the beating pad.  Order 0-3, wraps at the end.
+# THE MENU BED - "bw_menu_01": a slow CHICAGO MINOR-BLUES over an 80s drum
+# machine, ~94 BPM (speed 8).  16 rows to the bar, 4 bars to the pattern,
+# 4 patterns = a 12-bar minor blues in D plus a turnaround tag.  The shuffle
+# lives in the row grid: every off-beat sits at beat+3 of 4 (a triplet 8th),
+# which is the whole difference between a metronome and a blues.
+#   ch0 synth bass (the 80s timbre walking a 60s line)
+#   ch1 e-piano 7th-chord comps pushed off the one + answers
+#   ch2 the drum machine: kick 1&3, snare 2&4, swung brush-hats
+#   ch3 pad root under each pattern + square-lead blues licks
 # =============================================================================
 ARP_MIN, ARP_MAJ = 0x37, 0x47            # minor / major triad arpeggio
+ARP_M7, ARP_D7 = 0x3A, 0x4A              # m7 (+3,+10) / dom7 (+4,+10) colour
 
 # PITCH CEILING (real-hardware feedback: "piercing beeps").  Nothing melodic
-# sits above A2 (~660 Hz through the e-piano's 32-sample cycle), and every
-# arpeggio ROOT stays at or below D2 so root+7 semitones never leaves the
-# period table (an out-of-range arp is exactly the screech that was heard).
-def menu_pattern(bass, voice, padroot, first=False):
+# sits above A2 (~660 Hz through a 32-sample cycle), and every arpeggio ROOT
+# stays low enough that root+10 semitones never leaves the period table (an
+# out-of-range arp is exactly the screech that was heard).
+def drum_bar(p, base, quiet=False):
+    """One bar of the machine on ch2: kick on 1 & 3, snare on 2 & 4, and the
+    ride ticks SWUNG - beat+3 of 4 rows is the triplet 'and'."""
+    kv, sv, hv = (24, 20, 10) if quiet else (34, 26, 14)
+    put(p, base + 0, 2, S_KICK,  "C2", 0xC, kv)
+    put(p, base + 4, 2, S_SNARE, "C2", 0xC, sv)
+    put(p, base + 8, 2, S_KICK,  "C2", 0xC, kv)
+    put(p, base + 12, 2, S_SNARE, "C2", 0xC, sv)
+    for off in (3, 7, 11, 15):
+        put(p, base + off, 2, S_BRUSH, "C2", 0xC, hv)
+
+def menu_pattern(bass, voice, licks, padroot, first=False, quiet_drums=False):
     p = empty_pattern()
-    for (r, n) in bass:
-        put(p, r, 0, S_PLUCK, n)
-    for (r, smp, n, eff, param, vol) in voice:
+    for (r, n) in bass:                           # ch0: the walking synth bass
+        put(p, r, 0, S_SYNBASS, n)
+    for (r, smp, n, eff, param, vol) in voice:    # ch1: e-piano comps/answers
         put(p, r, 1, smp, n, eff, param)
         if vol and p[r + 1][1] is None:
             p[r + 1][1] = (0, None, 0xC, vol)     # settle the note quieter
-    for r in (4, 12, 20, 28, 36, 44, 52, 60):     # brushes on 2 and 4
-        put(p, r, 2, S_BRUSH, "C2")
-    put(p, 30, 2, S_BRUSH, "C2", 0xC, 10)         # ghost tick
-    put(p, 0, 3, S_PAD, padroot, 0xC, 14)         # the bed under it all
+    for bar in range(4):                          # ch2: the machine
+        drum_bar(p, bar * 16, quiet=quiet_drums)
+    put(p, 0, 3, S_PAD, padroot, 0xC, 13)         # ch3: bed, then the licks
+    for (r, n, vol) in licks:
+        put(p, r, 3, S_LEAD, n, 0xC, vol)
+    if licks:                                     # the bed breathes back in
+        back = min(56, max(r for (r, _n, _v) in licks) + 8)
+        if p[back][3] is None:
+            put(p, back, 3, S_PAD, padroot, 0xC, 11)
     if first:
         p[0][3] = (S_PAD, padroot, 0xF, 8)        # speed 8 rides the pad cell
-        p[1][3] = (0, None, 0xC, 14)
+        p[1][3] = (0, None, 0xC, 13)
     return p
 
-def harp(r, notes, vol=26):
-    """A rising plucked run - the Defender-of-the-Crown harp gesture, played
-    on the Karplus-Strong string.  Three notes, two rows apart."""
-    return [(r + i * 2, S_PLUCK, n, 0, 0, vol) for i, n in enumerate(notes)]
+def walk(root4):
+    """A walking blues bass bar: quarters on the beats, and a swung triplet
+    pickup into the next bar on beat4+3."""
+    (a, b, c, d), pickup = root4
+    bar = [(0, a), (4, b), (8, c), (12, d)]
+    if pickup:
+        bar.append((15, pickup))
+    return bar
+
+def bars(*bs):
+    out = []
+    for i, b in enumerate(bs):
+        out += [(r + i * 16, n) for (r, n) in b]
+    return out
 
 def song_menu():
-    p0 = menu_pattern(                            # Dm
-        [(0,"D1"),(12,"A1"),(16,"D1"),(28,"F1"),(32,"D1"),(44,"A1"),(48,"D1"),(58,"F#1")],
-        [(2,S_EP,"D2",0,ARP_MIN,30),(20,S_EP,"F2",4,0x24,26),
-         (34,S_EP,"D2",0,ARP_MIN,28)] + harp(50, ("D2","F2","A2")),
-        "D2", first=True)
-    p1 = menu_pattern(                            # Gm
-        [(0,"G1"),(12,"D2"),(16,"G1"),(28,"A#1"),(32,"G1"),(44,"D2"),(48,"G1"),(58,"A1")],
-        [(2,S_EP,"G1",0,ARP_MIN,30),(20,S_EP,"A#1",4,0x24,26),
-         (34,S_EP,"G1",0,ARP_MIN,28)] + harp(50, ("G1","A#1","D2")),
-        "G2")
-    p2 = menu_pattern(                            # Bb
-        [(0,"A#1"),(12,"F2"),(16,"A#1"),(28,"D2"),(32,"A#1"),(44,"F1"),(48,"G1"),(58,"A1")],
-        [(2,S_EP,"A#1",0,ARP_MAJ,30),(20,S_EP,"D2",4,0x24,26),
-         (34,S_EP,"A#1",0,ARP_MAJ,28)] + harp(50, ("A#1","D2","F2")),
-        "A#2")
-    p3 = menu_pattern(                            # A7 turning home to Dm
-        [(0,"A1"),(12,"E2"),(16,"A1"),(24,"C#2"),(32,"D2"),(40,"A1"),(48,"D1"),(56,"A1")],
-        [(2,S_EP,"A1",0,ARP_MAJ,30),(18,S_EP,"C#2",4,0x24,24),
-         (34,S_EP,"A1",0,ARP_MAJ,26)] + harp(48, ("A1","C#2","E2"))
-        + [(58,S_EP,"D2",0,0,30)],                # land home on D
+    # D minor blues: Dm7 | Dm7 | Dm7 | Dm7 / Gm7 | Gm7 | Dm7 | Dm7 /
+    #                A7 | Gm7 | Dm7 | A7-turn / tag
+    DmA = walk((("D1", "F1", "A1", "C2"), None))
+    DmB = walk((("D2", "C2", "A1", "F1"), "D1"))
+    GmA = walk((("G1", "A#1", "D2", "F1"), None))
+    A7A = walk((("A1", "C#2", "E2", "G1"), None))
+    p0 = menu_pattern(                            # four bars of home
+        bars(DmA, DmB, DmA, walk((("D1", "F1", "G1", "G#1"), "A1"))),
+        [(2, S_EP, "D2", 0, ARP_M7, 28), (34, S_EP, "D2", 0, ARP_M7, 26),
+         (52, S_EP, "F2", 4, 0x24, 24)],
+        [(18, "D2", 26), (21, "F2", 24), (23, "G2", 26), (26, "A2", 22)],
+        "D2", first=True)                         # a rising blues lick, swung
+    p1 = menu_pattern(                            # up to the iv and back
+        bars(GmA, walk((("G2", "F2", "D2", "A#1"), "G1")), DmA, DmB),
+        [(2, S_EP, "G1", 0, ARP_M7, 28), (34, S_EP, "D2", 0, ARP_M7, 26),
+         (20, S_EP, "A#1", 4, 0x24, 24)],
+        [(50, "C2", 26), (53, "A1", 24), (55, "G1", 22)],
+        "G2")                                     # the answer walks down
+    p2 = menu_pattern(                            # the V bar, and turn it
+        bars(A7A, GmA, DmA, walk((("A1", "G1", "F1", "E1"), None))),
+        [(2, S_EP, "A1", 0, ARP_D7, 30), (18, S_EP, "G1", 0, ARP_M7, 26),
+         (34, S_EP, "D2", 0, ARP_M7, 26), (50, S_EP, "A1", 0, ARP_D7, 28)],
+        [(18, "G#1", 22), (20, "A1", 26)],        # the flat-five leans in
         "A2")
+    p3 = menu_pattern(                            # tag: home + the turnaround
+        bars(DmA, walk((("D1", "F1", "A1", "C2"), "D2")),
+             walk((("D2", "C2", "A#1", "A1"), None)),   # the walk-down
+             walk((("D1", "A1", "D1", "A1"), None))),
+        [(2, S_EP, "D2", 0, ARP_M7, 28), (34, S_EP, "A1", 0, ARP_D7, 26),
+         (58, S_EP, "D2", 0, 0, 30)],             # land home on D
+        [(32, "D2", 26), (35, "C2", 24), (37, "A#1", 24), (40, "A1", 26)],
+        "D2", quiet_drums=True)                   # breathe before the wrap
     return "bw_menu_01", [p0, p1, p2, p3], [0, 1, 2, 3], 0
 
 
 # =============================================================================
-# THE MISSION BED - "bw_tension_01": three self-looping moods (0/1/2).
-# Rebuilt on the decaying instruments: real notes and rests, no drones.
+# THE MISSION BED - "bw_tension_01": three self-looping moods (0/1/2), now
+# on the blues-electro palette.  CALM is a smoky minor-blues room; TENSE puts
+# the 80s ostinato under the heartbeat; ALARM is a driving machine backbeat
+# with square-lead stabs climbing the D blues scale.
 # =============================================================================
 def pat_calm():
     p = empty_pattern()
     p[0][3] = (S_CRACKLE, "C2", 0xF, 6)           # room tone + speed 6
     p[1][3] = (0, None, 0xC, 14)
-    for (r, n) in ((0,"D1"),(20,"A1"),(32,"D1"),(52,"C1")):
-        put(p, r, 0, S_PLUCK, n)
+    for (r, n) in ((0,"D1"),(20,"F1"),(32,"A1"),(52,"C1")):
+        put(p, r, 0, S_PLUCK, n)                  # a Dm7 walk, upright, dry
     put(p, 0, 1, S_PAD, "D2", 0xC, 12)            # the bed, barely there
     put(p, 8, 2, S_BRUSH, "C2", 0xC, 12)
+    put(p, 11, 2, S_BRUSH, "C2", 0xC, 7)          # swung ghost: the shuffle
     put(p, 40, 2, S_BRUSH, "C2", 0xC, 10)
+    put(p, 24, 2, S_EP, "G#1", 0xC, 12)           # the flat five, far away...
+    put(p, 26, 2, S_EP, "A1", 0xC, 10)            # ...resolving, uneasy
     put(p, 48, 1, S_EP, "F2", 4, 0x15)            # one worried answer
     p[49][1] = (0, None, 0xC, 18)
     p[63][3] = (0, None, 0xB, 0)                  # hold this mood
@@ -260,10 +364,17 @@ def pat_calm():
 def pat_tense():
     p = empty_pattern()
     p[0][3] = (S_HISS, "C2", 0xF, 5)              # the radio wash + speed 5
-    for r in range(0, 64, 8):
-        put(p, r, 0, S_PLUCK, "D1" if (r // 8) % 2 == 0 else "F1")
+    for i, r in enumerate(range(0, 64, 8)):       # the 80s ostinato, walking
+        put(p, r, 0, S_SYNBASS, ("D1","D1","F1","D1","D1","C1","F1","G1")[i])
+        if i % 2 == 0:
+            put(p, r + 5, 0, S_SYNBASS,           # swung ghost push
+                ("D1","F1","D1","F1")[i // 2], 0xC, 16)
     for r in range(4, 64, 16):
         put(p, r, 2, S_KICK, "C2", 0xC, 32)       # a heartbeat, not a beat
+    for r in (12, 44):
+        put(p, r, 2, S_SNARE, "C2", 0xC, 12)      # a rim from the next room
+    for r in (9, 25, 41, 57):
+        put(p, r, 2, S_BRUSH, "C2", 0xC, 9)       # swung ticks
     put(p, 0, 1, S_PAD, "D#2", 0xC, 18)
     put(p, 32, 1, S_EP, "G#1", 0, ARP_MIN)        # the tritone leans in (low)
     p[33][1] = (0, None, 0xC, 22)
@@ -273,13 +384,16 @@ def pat_tense():
 def pat_alarm():
     p = empty_pattern()
     p[0][3] = (S_HISS, "C2", 0xF, 4)              # driving + speed 4
-    for r in range(0, 64, 4):
-        put(p, r, 0, S_PLUCK, "D1" if r % 16 else "C1")
-    for r in range(2, 64, 4):
-        put(p, r, 2, S_KICK, "C2")                # relentless
-    for r in (0, 16, 32, 48):                     # stabs climbing the alarm
-        put(p, r, 1, S_EP, "G1" if r < 32 else "A#1", 0, ARP_MIN)
-        p[r + 1][1] = (0, None, 0xC, 34)
+    runs = ("D1","D1","C1","D1","F1","F1","D1","C1",
+            "D1","D1","C1","D1","G1","F1","D1","C1")
+    for i, r in enumerate(range(0, 64, 4)):
+        put(p, r, 0, S_SYNBASS, runs[i])          # the machine bass, running
+    for r in range(0, 64, 8):
+        put(p, r, 2, S_KICK, "C2")                # four on the floor...
+        put(p, r + 4, 2, S_SNARE, "C2", 0xC, 34)  # ...with the backbeat
+    for i, r in enumerate((0, 16, 32, 48)):       # stabs climbing the blues
+        put(p, r, 1, S_LEAD, ("G1","A#1","C2","D2")[i], 0, ARP_M7)
+        p[r + 1][1] = (0, None, 0xC, 32)
     p[63][3] = (0, None, 0xB, 2)                  # hold this mood
     return p
 

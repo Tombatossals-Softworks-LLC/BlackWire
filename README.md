@@ -3,6 +3,22 @@
 > A surveillance / tactical-infiltration thriller for the Commodore Amiga 500.
 > Chicago, 1988. You are the brain in the van. The rookie is your hands in the dark.
 
+**[Download V18 for Amiga](https://raw.githubusercontent.com/Tombatossals-Softworks-LLC/BlackWire/main/release/blackwire.adf)** · [Quick start](release/README.md) · [Ficha de prensa](release/press-v18.md) · [Galería y auditoría en español](docs/AUDIT_V18.md)
+
+![Black Wire title](docs/screenshots/title.png)
+![Cermak surveillance van](docs/screenshots/van.png)
+
+V18 adds a channel countdown for mandatory recordings on Patrol and Detective.
+The agent waits at the exit for Deacon. The report separates field performance
+from the court ruling. All ten locations still fit on one 880 KiB disk.
+Look for **V18** beside the subtitle. The story and controls remain in English.
+
+Click the floor or radar to plan a route. Click Sparrow to work at his
+position, a suspect for a photo, or the exit to leave. **F1** holds time and
+shows all known tasks. **F2** runs a quiet watch at four simulation steps per
+tick. Speech or danger ends the wait. Use **Space** to roll and stop tape.
+Keep the right channel selected until **FILED** appears.
+
 **BLACK WIRE** is an original game — a spiritual successor to the late-80s
 "rookie agent + surveillance van" concept, rebuilt as a harder, darker, more
 tactical infiltration and evidence-management thriller. It is **not** a remake
@@ -34,8 +50,8 @@ the firefight and still lose the case.
 | Chipset | OCS / ECS |
 | Display | PAL 320×256, 16 colours in-game, 32 on title/static screens |
 | Audio | 4-channel ProTracker MOD + 8-bit SFX (Paula) |
-| Input | Mouse + keyboard (mouse-driven; no joystick) |
-| Media | 2× ADF (880 KB each) |
+| Input | Mouse in port 1, joystick in port 2, keyboard |
+| Media | 1 bootable 880 KiB ADF |
 | Verified on | WinUAE / FS-UAE (cycle-exact A500, 1 MB) |
 
 ## Build toolchain
@@ -84,7 +100,7 @@ BlackWire/
 The game is now retitled **The Cicero Tapes** and carries the redesign's core
 mechanic: every planted bug is a **channel** on a new WIRE console, only one
 channel is monitored at a time, and speech becomes evidence only while the
-**finite tape** (M01: six minutes against a 27-minute night) is rolling on it.
+**finite tape** (M01 gives you 2:30 for a nine-minute watch on Detective) is rolling on it.
 The van's right column is re-laid out around the new wire monitor (channel
 tabs, blinking REC lamp, signal-quality gauge, a live typewriter transcript
 whose `~redacted~` spans render as blocks when the signal is poor), the status
@@ -327,34 +343,19 @@ wire live off the relay, the payoff on tape:
 
 ![M04 The Union Man, played (host render)](docs/screenshots/union.png)
 
-**When *not* to listen — the bug sweep.** The wire's counter-move (Director's Cut
-doc 05, the RF-sweep beat, and M04's "the wire can be found" pat-down): a mission
-can fire a **`SWEEP`** of a room, and any channel still *carrying* there when the
-sweep completes is **found and burned** — dead for the op, a legal-heat spike, a
-trace they'll remember. The player's answer is to **go dark**: press **D** to
-power the channel down (it goes silent, the transcript stops, the VU falls to
-nothing) and ride out the sweep, then power it back up — trading coverage for
-survival. A body wire whose informant simply *left the swept room* survives too.
-It's the first beat that punishes listening at the wrong moment, and it makes the
-REC light a liability as often as an asset. New `SWEEP` event (`- at Ns: sweep
-<room> <secs>`), the **D**/power-down control, van indicators (dark and burned
-channels recolour; a blinking `SWEEP nnS` countdown), and nine self-tests — all
-portable and RNG-free. (Ducking dark at the *last* second no longer saves you: a
-channel caught carrying at **any** point in the pass is found.)
+**Surviving a sweep.** The wire header identifies the threatened channel,
+the D key and the seconds left. Select the channel and press **D** to
+power down. For sweeps lasting at least eight seconds, the first four
+seconds are a warning. After that, transmitting even briefly in the room
+flags the channel to burn at the end of the sweep. Restore power with
+**D** once the countdown clears. A body wire moves with its wearer.
 
-**A fifth hand-authored operation — M05 "The Kedzie Exchange."** The wire-mastery
-exam, and the sweep's centerpiece (Director's Cut doc 05): a currency exchange
-after hours where cops, crew, ward and union split the month at one table. **Four
-bugs are live at once** — table, office, alley, counter — and you have one pair of
-ears, 4:00 of tape, and a meeting that moves rooms. The floor threat is light *on
-purpose*; the war is for your attention. Mid-meet, they **sweep the table for
-bugs — the very channel carrying the allocation, your best line** — so the exam's
-hardest question is a real dilemma: take CH-2 dark and lose the split, or ride it
-out and lose the bug (and eat the heat). None of the tape is a hard fail (a thin
-summit just makes the counts hurt); the required spine is the frame (both sides at
-one table) and a clean exit. Authored by hand (`data/missions/m05.mission` +
-`data/maps/m05_kedzie.map`), excluded from the generator, winnability-checked, and
-played end to end by the host sim — the split captured on CH-2 *through* the sweep:
+**M05 · The Kedzie Exchange.** Four live channels cover the table, the
+office, the alley and the counter. On Detective, the entire reel lasts
+2:30. Just as the four parties split the money, a sweep starts at the
+table. Keep C2 hot to get the split and risk the bug, or save it and
+switch to Muran's office. The photograph and extraction are required.
+The extra lines can make the difference at the case board.
 
 ![M05 The Kedzie Exchange, played (host render)](docs/screenshots/kedzie.png)
 
@@ -478,10 +479,8 @@ verified on the host**, with the Amiga blitter/copper primitives written behind
 placeholder is gone); **audio is wired** — ptplayer MOD + `mt_playfx` SFX on the
 Amiga (drop in `tools/ptplayer/ptplayer.asm`), host trace under test;
 **input + the direct-control emergency mode** are in — the Amiga is driven by
-**mouse + keyboard** (the game is mouse-first: the left button is SELECT, the
-mouse and arrow keys steer the cursor; no joystick is read, so an unconnected
-port can't inject phantom input), and a `GS_ACTION` mode where the player
-grabs the panicking rookie and drives him out by hand; and **the AI has depth
+a **port 1 mouse, port 2 joystick and keyboard**. The emergency mode
+lets you steer Sparrow out of danger by hand, and **the AI has depth
 (M4)** — guards sweep multiple points, look around, and pull nearby guards into
 a coordinated search on a sighting — and their **vision cones are drawn on the
 map** (the exact tiles `actor_can_see` covers, tinted dim while patrolling,
@@ -534,35 +533,23 @@ without hardware. **Scanline copper bands** add per-line palette changes at
 zero draw cost: the status bar **pulses red when the building goes hot**, and
 the static screens carry **smooth copper gradient skies** (below) — applied on
 the Amiga as WAIT/MOVE pairs and by the host decoder row-by-row, so even the
-copper effects are verified. The **keyboard is real** on hardware too: a polled
-CIA-A serial reader with the proper ≥85 µs handshake (PORTS masked for the
-session, restored on exit) drives the cursor keys, ESC/TAB and every order
-hotkey.
+copper effects are verified. The keyboard uses an AmigaOS input.device
+handler. It latches game actions on key-down, ignores repeat events and
+leaves the serial handshake and disk interrupts to the system.
 *Running* the disk still needs a user-supplied Kickstart ROM in FS-UAE/WinUAE.
 See [`docs/BUILD_AMIGA.md`](docs/BUILD_AMIGA.md).
 
-**The title and briefing screens are real 32-colour art, and they're alive.**
-Static screens step up to a **5-bitplane / 32-colour** display: a separate wider
-copper list on the Amiga, decoded to PNG on the host through the same portable
-composition, so the richer bitplane math is verified without an emulator (the
-title genuinely uses colours a 4-plane frame can't hold). The title is a
-Chicago-1988 night scene — a **smooth copper-gradient sky** (one palette index
-swept per scanline from black overhead through night blues and teal haze into
-the sodium glow on the horizon — a real Amiga trick, zero draw cost), a lit
-skyline, wet-street reflections and the hanging **black wire** under the logo.
-It **fades in** (a per-frame palette ramp that carries the gradient with it),
-**rain falls through the sky** (each drop restores the exact pixel it covered,
-so it never eats the moon or wire), **windows flicker** in the skyline, a
-**spark runs along the wire**, and the **PRESS FIRE prompt blinks**
-(`make screenshot-title`). The campaign epilogue gets a copper **dawn** the
-same way, and the defeat screen a **blood-red wash** around the severed wire:
+**Chicago, November 1988.** A figure waits under the railway. The teletype
+brings the first lead. On the title screen the van's lamps and their
+reflections pulse while the controls stay visible. The static screens use
+five bitplanes and independent 32-colour palettes.
 
-![32-colour noir title screen (host render)](docs/screenshots/title.png)
+![Chicago in the rain](docs/screenshots/splash.png)
+![The opening wire](docs/screenshots/intro.png)
 
-The fade-in, frame by frame (dim → mid → full) — a real palette ramp driven on
-the copper on the Amiga, verified on the host:
+The title fades up through the copper palette.
 
-![Title fade-in filmstrip (host render)](docs/screenshots/title_intro.png)
+![Title fade-in](docs/screenshots/title_intro.png)
 
 **Pull the stick down at the title** (or press ESC) for a **field-manual
 controls card** — movement, the action keys, and every order hotkey — so a
@@ -571,34 +558,23 @@ tester who just booted the disk knows the rig without digging through docs
 
 ![Controls / how-to-play screen (host render)](docs/screenshots/controls.png)
 
-Leave the title alone and the disk slips into a 1991-style **attract loop** —
-after ~15 seconds it shows the controls card for a few beats and swings back,
-until any input reclaims it.  And push **UP** for the **CASE CODE** card: the
-campaign issues a **password** (printed on every evidence board and on the case
-files screen) packing your unlocked missions, per-mission results and verdicts,
-the rookie's stats and a checksum — the length follows the campaign
-(`CODE_CHARS`, five-bit-symbol aligned; 18 glyphs for the ten-op cut, carrying
-the difficulty mode and consequence flags too) — the
-period-correct way back into a campaign on a write-protected disk (`make`
-target: the host `code` screenshot mode):
+Leave the title idle for about 30 seconds to see the field manual.
+Push **UP** for the case code. The case files screen and debrief give you
+the code for the current campaign in modes with saves enabled.
 
-![Case-code entry card (host render)](docs/screenshots/code.png)
+![Case-code entry card](docs/screenshots/code.png)
 
 The **briefing screen** is a classified dossier that lists the mission's **real
-objectives** (required vs. optional, straight from the loaded mission data), so
-`make screenshot-brief` on M01 shows plant / photograph / extract as the
-required set and collect-evidence as optional:
+objectives** (required vs. optional, straight from the loaded mission data), so the Cermak dossier names the office, the deal, Malone and the dock.
+The ledger and the second recording are optional.
 
 ![32-colour briefing / dossier (host render)](docs/screenshots/brief.png)
 
-**Screens fade between each other.** The same palette-ramp that fades the title
-in also carries the 4-bitplane game screens: entering the case-files, a van, or
-the evidence board **fades up from black** (the van↔action swap stays instant),
-applied on the Amiga by ramping the game copper's colours each frame and on the
-host at PPM-decode time — so it never disturbs the stored palette. Here the
-case-files screen fades in, black → mid → full:
+The loading card stays on screen while the next briefing is assembled.
+The first view of a mission starts at a readable brightness. Taking direct
+control keeps the current view.
 
-![Case-files fade-in (host render)](docs/screenshots/transition.png)
+![Disk access](docs/screenshots/loading.png)
 
 **The canonical ten-operation campaign, all hand-authored, playable end to
 end.** The Director's Cut is **ten authored operations** (doc 11 §4): **M01–M10
@@ -664,10 +640,8 @@ ENDING=verdict|fire|deal`:
 
 ![Ending C — The Quiet Room (host render)](docs/screenshots/ending_quietroom.png)
 
-Lose the agent and the wire is cut — a **defeat screen** (`SCREEN_DEFEAT`) with
-the severed black wire, why the op collapsed, and where. It closes on **Adler's
-three inches on page fourteen**: *unidentified man found, Cicero. The city did
-not notice.* That is the punishment (`make screenshot-defeat`):
+The failed operation gets a headline in the Beacon. The account changes
+with the reason for failure, including a missed deadline and a lost witness.
 
 ![Defeat screen (host render)](docs/screenshots/defeat.png)
 
@@ -688,43 +662,31 @@ ledger and a lift was witnessed, so a tactical **PARTIAL** becomes a legal
 
 ![Post-mission evidence board (host render)](docs/screenshots/debrief.png)
 
-The campaign now plays across **two tilesets**: the `industrial_a` warehouses
-and an `office_a` **downtown set** (carpet squares, panelled walls, walnut
-desks, filing cabinets, a ceiling camera and an elevator exit) — missions pick
-theirs via the `TILESET:` header, so Cicero's warehouses and the Loop's offices
-read as different worlds:
+The campaign uses **ten location-specific tile banks**. A nightclub bar,
+the municipal stacks, the switchboard and the hotel curtains each have
+their own light and fittings. Survey mode shows permanent architecture.
+Movable evidence and people require a clear sightline.
 
-![industrial_a tileset](docs/screenshots/tiles_industrial.png)
-![office_a tileset](docs/screenshots/tiles_office.png)
+![Cermak scenery](docs/screenshots/tiles_industrial.png)
+![Records office scenery](docs/screenshots/tiles_office.png)
 
-The **camera feed is a phosphor CRT**: a dim monitor carries dark scanlines, and
-**video static climbs with suspicion** (and snows over a lost signal) — a
-deterministic LFSR that shimmers frame to frame yet verifies on the host.
+The CRT identifies a subject in range and confirms a filed photograph.
+Video interference increases with suspicion.
 
 **The van feels manned.** The active order's target tile carries an **animated
 crosshair** (white for movement, amber for fieldwork — gone the moment the
 agent arrives, never shown on unexplored ground), a **green sweep beam** scans
 the radar continuously, **radio traffic types itself out** character by
 character on a wire ticker over the map (with soft key blips, then clears), and
-**F1 holds the whole operation** — the world freezes under a SURVEILLANCE HOLD
+**F1 holds the whole operation** — the world freezes under an ON HOLD
 banner while the monitors keep painting.  You *hear* the op too: once the
 rookie is scared his **heartbeat bleeds into the van feed**, tightening as
 stress climbs toward panic, and every completed objective lands a **rising
 three-note stinger**.
 
-The image below is a **real host render** of the van — the same composition code
-that drives the Amiga — captured by `make screenshot` after running the actual
-simulation on the **real Cermak map streamed from a compiled BWAD**. The map is drawn
-with the generated dithered noir tileset (concrete-crosshatch floors, brick
-walls, the office desk), with a **scaled whole-level radar** in the corner (explored
-ground only — the rookie, seen guards, evidence and exits as blips) and a
-**pulsing glow** on the key evidence and the extraction so the eye finds them.
-The rookie
-(green **R**) is in the office beside the
-suspect (amber **S**) and the cash ledger; he has taken a clean photograph
-(chain-of-custody intact, so `EV 125`), the camera shows the **target's face** on
-the CRT feed beside "SUBJECT IN FRAME", and the menu lights `BUG`/`PHOTO` in
-context:
+At Cermak, Sparrow has reached the office and photographed the suspect.
+The wire is recording. Completed tasks give way to outstanding work when
+the list exceeds four rows. F1 shows the whole list.
 
 ![BLACK WIRE surveillance van (host render)](docs/screenshots/van.png)
 

@@ -306,7 +306,7 @@ const char *count_elem_note(u8 i, u8 role)
 
 const char *counts_clerk_line(void)
 {
-    static char line[LOG_LINE_CHARS + 8];
+    static char line[sizeof "THE STATE CAN SUSTAIN 0 COUNTS."];
     u8 n = counts_sustained();
     const char *tail;
     int p = 0;
