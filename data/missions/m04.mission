@@ -12,11 +12,13 @@
 
 MISSION_ID:  M04_UNION_HALL
 TITLE:       The Union Man
+INTEL_1:     DEACON WILL WEAR THE WIRE ONCE.
+INTEL_2:     STAY CLOSE. HE HAS TWO KIDS.
 MAP:         m04_union_hall
-TILESET:     office_a
+TILESET:     hall
 MOD:         bw_tension_01
-TIME_LIMIT:  780            # 13:00 - the meet runs late and moves once
-TAPE_SECONDS: 300           # 5:00 - two channels, one pair of ears
+TIME_LIMIT:  360            # 6:00 - was 780 with the last beat at 200s
+TAPE_SECONDS: 150           # 2:30 - two channels, one pair of ears
 SEED:        0x04D3
 
 # --- Rooms ------------------------------------------------------------------
@@ -46,10 +48,10 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - RECORD   payoff_tape      required     # the payoff on DEACON's wire (ACT)
-  - EXTRACT  rookie_agent     required
-  - PHOTO    suspect_roan     optional     # the envelope changing hands
-  - RECORD   roan_voice       optional     # Roan on the office phone (hidden)
+  - RECORD   payoff_tape      required "C1 PAYOFF"     # the payoff on DEACON's wire (ACT)
+  - EXTRACT  rookie_agent     required "EXIT BUILDING"
+  - PHOTO    suspect_roan     optional "PHOTO ROAN"     # the envelope changing hands
+  - RECORD   roan_voice       optional "C2 PHONE CALL"     # Roan on the office phone (hidden)
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -79,8 +81,8 @@ CHANNELS:
   - ch_phone   TAP   room room_office         live
 
 WIRE:
-  - 95..115  ch_deacon quality 200 text "ROAN: YOU EARNED THE ENVELOPE. TAKE IT."
-  - 120..150 ch_deacon quality 200 elem payoff_tape text "ROAN: SAME SPLIT AS ~CICERO~. EVERY MONTH." alt "CHICAGO"
+  - 95..115  ch_deacon quality 200 text "ROAN: THAT ENVELOPE IS YOURS. TAKE IT."
+  - 120..150 ch_deacon quality 200 elem payoff_tape text "ROAN: SAME CUT AS ~CICERO~. EVERY MONTH." alt "CHICAGO"
   - 200..225 ch_phone  quality 180 elem roan_voice  text "ROAN: TELL COUNSEL IT'S HANDLED."
 
 # --- Events -----------------------------------------------------------------
@@ -88,9 +90,15 @@ WIRE:
 # detector.  Take DEACON's wire dark (press D) until the sweep passes, or it is
 # found - burned, and the room turns.  This is "the wire can be found" (doc 05).
 EVENTS:
-  - at 60s:                           radio "DEACON's inside, wired. Stay close or you'll lose him."
-  - at 155s:                          sweep room_meeting 30
-  - at 195s:                          radio "Roan's on the office phone. Switch channels for his voice."
+  - at 25s:                           radio "DEACON's inside, wired. Stay close or you'll lose him."
+  - at 55s:                           radio "Give him room. Get too close and they'll find the wire."
+  - at 85s:                           radio "Roan's table is the far booth. Find an angle you can hold."
+  - at 144s:                          radio "Sweep in six seconds. Press D on C1 when filed."
+  - at 150s:                          sweep room_meeting 30
+  - at 178s:                          radio "Roan's heading to the office. Listen on C2."
+  - at 230s:                          radio "He hung up. Watch the door, not the phone."
+  - at 255s:                          radio "The envelope's in Deacon's coat. Get him out."
+  - at 280s:                          radio "They're done. Bring him home."
   - if alarm > 60:                    radio "The floor's turning. Get DEACON out - now."
 
 # --- Radio / dialogue bank --------------------------------------------------
@@ -106,6 +114,6 @@ TUNING:
   rookie_stats:        nerve 150 obedience 160 instinct 160 stealth 150 search 140 street_sense 140 trust 165
   civ_harm_threshold:  1
   intended_route:      "entrance -> corridor -> meeting floor (relay DEACON, record the payoff) -> office phone (Roan's voice) -> X"
-  par_time:            360s
+  par_time:            250s
 
 END

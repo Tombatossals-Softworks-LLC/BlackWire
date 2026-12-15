@@ -13,11 +13,13 @@
 
 MISSION_ID:  M09_LOWER_WACKER
 TITLE:       Lower Wacker
+INTEL_1:     THEY KEPT THE ORIGINAL FROM '68.
+INTEL_2:     PICK THE NW LOCK. CARRY IT OUT.
 MAP:         m09_wacker
-TILESET:     office_a
+TILESET:     wacker
 MOD:         bw_tension_01
-TIME_LIMIT:  660            # 11:00 - slow going with the box on your back
-TAPE_SECONDS: 120           # 2:00 - one bug on the annex line
+TIME_LIMIT:  300            # 5:00 - was 660 with the last beat at 130s
+TAPE_SECONDS: 90            # 1:30 - one bug on the annex line
 SEED:        0x09D5
 
 # --- Rooms ------------------------------------------------------------------
@@ -43,9 +45,9 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - COLLECT  reel_1968     required     # carry the box out of the building
-  - EXTRACT  rookie_agent  required
-  - COLLECT  ledger_index  optional     # the Firm's current ledger index
+  - COLLECT  reel_1968     required "TAKE REEL TO X"     # carry the box out of the building
+  - EXTRACT  rookie_agent  required "EXIT DOCK"
+  - COLLECT  ledger_index  optional "VAULT INDEX"     # the Firm's current ledger index
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -67,7 +69,10 @@ CHANNELS:
   - ch_annex  BUG  room room_annex  live
 
 WIRE:
-  - 40..60  ch_annex quality 200 text "GUARD: NOBODY COMES DOWN HERE AT NIGHT."
+  - 40..60   ch_annex quality 200 text "GUARD: NOBODY COMES DOWN HERE AT NIGHT."
+  - 95..115  ch_annex quality 190 text "GUARD: THE '68 SHELF? NOT ON MY SHEET."
+  - 160..180 ch_annex quality 190 text "GUARD: SOMEBODY CALLED. WATCH THE ANNEX."
+  - 205..225 ch_annex quality 190 text "GUARD: I DON'T ASK. I JUST WALK IT."
 
 # --- Doors ------------------------------------------------------------------
 # The annex is gated.  SEARCH the door to pick it - then the box is behind it.
@@ -76,9 +81,12 @@ DOORS:
 
 # --- Events -----------------------------------------------------------------
 EVENTS:
-  - at 40s:                           radio "The 1968 box is in the annex. It can't be shot - it walks out with you."
-  - at 100s:                          radio "Sloan's on our own line. First time ever. 'Abort. Walk away.'"
-  - at 130s:                          corrupt_police_arrive after 30s
+  - at 20s:                           radio "The '68 box is in the annex. Carry it all the way out."
+  - at 70s:                           radio "No patrols. Nobody's supposed to know this place exists."
+  - at 125s:                          corrupt_police_arrive after 30s
+  - at 140s:                          radio "Sloan's on our own line. First time ever. 'Abort. Walk away.'"
+  - at 190s:                          radio "Those aren't ours. Somebody told them exactly where to stand."
+  - at 235s:                          radio "Box on your back and the whole city over your head. Move."
   - if alarm > 60:                    radio "They're responding like it's a break-in. Because now it is one."
 
 # --- Radio / dialogue bank --------------------------------------------------
@@ -94,6 +102,6 @@ TUNING:
   rookie_stats:        nerve 175 obedience 150 instinct 170 stealth 160 search 165 street_sense 165 trust 180
   civ_harm_threshold:  1
   intended_route:      "dock -> corridor -> pick the annex -> hoist the box -> haul it (slow, no cover) back to X"
-  par_time:            330s
+  par_time:            215s
 
 END

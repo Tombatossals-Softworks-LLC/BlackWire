@@ -12,6 +12,7 @@
 #include "tilemap.h"
 #include "audio.h"
 #include "sparrow.h"
+#include "commands.h"
 
 /* --- Tuning --------------------------------------------------------------- */
 #define DANGER_RANGE_D2   16    /* squared tiles: "an alerted guard is close"  */
@@ -99,7 +100,7 @@ int rookie_dive_to_cover(void)
     Actor *r = actor_rookie();
     RookieState *rk = &g_game.rookie;
     u8 cx, cy;
-    if (r == NULL) {
+    if (r == NULL || (rk->flags & RKF_CARRYING)) {
         return FALSE;
     }
     if (find_adjacent_cover(r, &cx, &cy)) {
@@ -150,6 +151,8 @@ void ai_rookie_step(void)
      * rookie is exposed.  Independent of any standing order. */
     if (threat_d2 <= DANGER_RANGE_D2 && !(rk->flags & RKF_HIDDEN)) {
         if (bw_chance(rk->instinct) && rookie_dive_to_cover()) {
+            if (rk->active_cmd != CMD_NONE)
+                bw_radio("IN COVER. ORDER DROPPED.");
             rk->active_cmd = CMD_NONE;         /* drops the standing order */
             rookie_add_trust(-2);              /* he had to save himself */
             sparrow_say(SP_NEAR_MISS);
@@ -224,39 +227,12 @@ int rookie_obedience_roll(u8 command, u8 risk)
 u8 rookie_suggest(void)
 {
     Actor *r = actor_rookie();
-    u8 i;
-    if (r == NULL) {
-        return CMD_NONE;
-    }
-
-    /* Danger trumps everything: suggest cover. */
-    if (nearest_threat_d2(r->tx, r->ty) <= DANGER_RANGE_D2) {
-        return CMD_HIDE;
-    }
-
-    /* Adjacent evidence anchor -> suggest a search. */
-    {
-        static const s8 dx8[8] = { 0, 1, 1, 1, 0, -1, -1, -1 };
-        static const s8 dy8[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
-        for (i = 0; i < 8; ++i) {
-            MapCell *c = tilemap_cell(r->tx + dx8[i], r->ty + dy8[i]);
-            if (c != NULL && (c->flags & (TF_EVIDENCE | TF_INTERACT))) {
-                return CMD_SEARCH;
-            }
-        }
-    }
-
-    /* Clean line to a suspect with the camera in hand -> suggest a photo. */
-    if (g_game.rookie.flags & RKF_HASCAMERA) {
-        for (i = 0; i < MAX_ACTORS; ++i) {
-            Actor *a = &g_game.actors[i];
-            if (a->type == ACTOR_SUSPECT && a->state != ST_DEAD &&
-                tilemap_los(r->tx, r->ty, a->tx, a->ty) &&
-                bw_dist2(r->tx, r->ty, a->tx, a->ty) <= 36) {
-                return CMD_PHOTO;
-            }
-        }
-    }
+    if (r == NULL) return CMD_NONE;
+    if (nearest_threat_d2(r->tx, r->ty) <= DANGER_RANGE_D2 &&
+        command_available(CMD_HIDE)) return CMD_HIDE;
+    if (command_available(CMD_SEARCH)) return CMD_SEARCH;
+    if (command_available(CMD_PLANT_BUG)) return CMD_PLANT_BUG;
+    if (command_available(CMD_PHOTO)) return CMD_PHOTO;
     return CMD_NONE;
 }
 

@@ -13,10 +13,12 @@
 
 MISSION_ID:  M06_CARINI_BASEMENT
 TITLE:       Carini's Basement
+INTEL_1:     A DEAD CLERK SIGNED THE RELEASE.
+INTEL_2:     FOUR MINUTES. ONLY NAMED FILES.
 MAP:         m06_courthouse
-TILESET:     office_a
+TILESET:     basement
 MOD:         bw_tension_01
-TIME_LIMIT:  480            # 8:00 on the clock...
+TIME_LIMIT:  300            # 5:00 on the clock (was 480, last beat at 120s)...
 WARRANT_SECONDS: 240        # ...but only 4:00 of it is legal
 TAPE_SECONDS: 120           # 2:00 - a single phone tap on the courthouse line
 SEED:        0x06F1
@@ -44,11 +46,11 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - COLLECT  leak_filing    required     # the court copy (legal within 4:00)
-  - EXTRACT  rookie_agent   required
-  - COLLECT  sign_ledger    optional     # who unsealed it (the sign-in ledger)
-  - RECORD   phone_evi      optional     # the courthouse line (the dead clerk)
-  - COLLECT  boxes_1968     hidden       # the 1968 boxes - never on the warrant
+  - COLLECT  leak_filing    required "NW COURT COPY"     # the court copy (legal within 4:00)
+  - EXTRACT  rookie_agent   required "EXIT BASEMENT"
+  - COLLECT  sign_ledger    optional "NE SIGN-IN LOG"     # who unsealed it (the sign-in ledger)
+  - RECORD   phone_evi      optional "C1 CLERK CALL"     # the courthouse line (the dead clerk)
+  - COLLECT  boxes_1968     hidden "1968 BOXES"       # the 1968 boxes - never on the warrant
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -78,7 +80,9 @@ CHANNELS:
   - ch_tap  TAP  room room_desk  live
 
 WIRE:
-  - 60..85  ch_tap quality 180 elem phone_evi text "VOICE: HE DIED IN ~JANUARY~. WHO SIGNED?" alt "MARCH"
+  - 60..85   ch_tap quality 180 elem phone_evi text "VOICE: HE DIED IN ~JANUARY~. WHO SIGNED?" alt "MARCH"
+  - 115..135 ch_tap quality 190 text "VOICE: WHO CUT THE SEAL? GIVE ME A NAME."
+  - 175..195 ch_tap quality 190 text "VOICE: IT WAS NEVER SEALED. UNDERSTOOD."
 
 # --- Doors ------------------------------------------------------------------
 # The records cage is gated and locked.  SEARCH it to pick the lock (noisy) -
@@ -89,7 +93,11 @@ DOORS:
 # --- Events -----------------------------------------------------------------
 EVENTS:
   - at 20s:                           radio "Carini's warrant is live. Four minutes, then you're a burglar."
-  - at 120s:                          radio "The unsealing signature? A clerk who died in January."
+  - at 45s:                           radio "Cage in back. The files in there shouldn't exist."
+  - at 90s:                           radio "The unsealing signature? A clerk who died in January."
+  - at 145s:                          radio "Somebody kept signing in a dead man's name for eleven months."
+  - at 205s:                          radio "Warrant's nearly out. After that it's burglary."
+  - at 235s:                          radio "Time. Whatever you're holding is what we've got."
   - if alarm > 60:                    radio "Bailiff's stirring. Don't make this a break-in on tape."
 
 # --- Radio / dialogue bank --------------------------------------------------

@@ -13,11 +13,13 @@
 
 MISSION_ID:  M07_PACKINGHOUSE
 TITLE:       The Packinghouse
+INTEL_1:     DEACON MISSED HIS KIDS' PICKUP.
+INTEL_2:     GET HIM OUT OF THE NW OFFICE.
 MAP:         m07_packinghouse
-TILESET:     industrial_a
+TILESET:     packing
 MOD:         bw_tension_01
-TIME_LIMIT:  600            # 10:00 - a rescue against the shift
-TAPE_SECONDS: 180           # 3:00 - two bugs, one dangerous choice
+TIME_LIMIT:  300            # 5:00 - was 600 with the last beat at 150s
+TAPE_SECONDS: 120           # 2:00 - two bugs, one dangerous choice
 SEED:        0x07B2
 
 # --- Rooms ------------------------------------------------------------------
@@ -48,10 +50,10 @@ ROUTES:
 
 # --- Objectives -------------------------------------------------------------
 OBJECTIVES:
-  - EXTRACT  civilian_deacon  required     # the rescue: get him out alive
-  - EXTRACT  rookie_agent     required
-  - RECORD   scafidi_voice    optional     # Scafidi's order (count 5's WHO)
-  - PHOTO    suspect_scafidi  optional     # Mr. Fixtures, in the frame
+  - EXTRACT  civilian_deacon  required "RESCUE DEACON"     # the rescue: get him out alive
+  - EXTRACT  rookie_agent     required "EXIT WITH HIM"
+  - RECORD   scafidi_voice    optional "C2 THE ORDER"     # Scafidi's order (count 5's WHO)
+  - PHOTO    suspect_scafidi  optional "PHOTO SCAFIDI"     # Mr. Fixtures, in the frame
 
 # --- Fail conditions --------------------------------------------------------
 # (rookie_dead / clock / key evidence are the standard set; DEACON killed in the
@@ -79,7 +81,9 @@ CHANNELS:
 
 WIRE:
   - 40..55   ch_office quality 200 text "GUARD: HE SITS TILL FIXTURES SAYS SO."
+  - 95..115  ch_office quality 190 text "GUARD: WAIT FOR THE SHIFT TO CLEAR."
   - 150..180 ch_kill   quality 170 elem scafidi_voice text "SCAFIDI: PUT HIM IN THE ~COLD~ ROOM." alt "BACK"
+  - 205..225 ch_kill   quality 190 text "SCAFIDI: AND NOBODY SAW HIM COME IN. RIGHT?"
 
 # --- Doors ------------------------------------------------------------------
 # The foreman's office is locked with DEACON inside.  SEARCH the door to pick it
@@ -90,7 +94,10 @@ DOORS:
 # --- Events -----------------------------------------------------------------
 EVENTS:
   - at 20s:                           radio "DEACON's in the foreman's office. Get him. Get him OUT."
-  - at 145s:                          radio "Scafidi's on the kill floor. Stay for the order, or run him out now."
+  - at 70s:                           radio "Shift change in the chill room. Move now."
+  - at 125s:                          radio "Scafidi's on the kill floor. Wait for his order or run."
+  - at 178s:                          radio "Cold room. He just told them where to put a man."
+  - at 235s:                          radio "You've got the sentence. Now get DEACON past the dock."
   - if alarm > 60:                    radio "They've made you. Guns come out in a place like this. Move."
 
 # --- Radio / dialogue bank --------------------------------------------------
@@ -106,6 +113,6 @@ TUNING:
   rookie_stats:        nerve 170 obedience 160 instinct 170 stealth 150 search 160 street_sense 160 trust 175
   civ_harm_threshold:  0
   intended_route:      "dock -> catwalk -> pick the office -> free DEACON -> (dare the wire?) -> lead him to the dock -> X"
-  par_time:            360s
+  par_time:            215s
 
 END

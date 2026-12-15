@@ -52,6 +52,21 @@ void render_set_code_line(const char *code, u8 cursor, u8 status);
  */
 void render_set_copper_bands(const CopperBand *bands, u8 count);
 
+/*
+ * render_clear - fill the whole game screen with one palette colour.  This is
+ * a BLITTER fill on the Amiga (one op per plane), so it is the right way to
+ * lay a screen's ground: the CPU rect path costs ~40 K plane read-modify-
+ * writes for the same pixels.
+ */
+void render_clear(u8 color);
+
+/*
+ * render_campaign_select - the case-files selection fast path: repaint ONLY
+ * the dossier rows named in 'rowmask' (bit i = row i), straight into the
+ * displayed buffer.  A cursor move costs two rows instead of a full page.
+ */
+void render_campaign_select(u16 rowmask);
+
 /* --- Lifecycle ----------------------------------------------------------- */
 
 /*
@@ -129,7 +144,9 @@ void render_map_viewport(void);   /* MON 1: dirty tiles + fog               */
 void render_vision_cones(void);   /* guard vision cones, under the actors   */
 void render_map_ambience(void);   /* pulsing glow on evidence / extraction  */
 void render_bobs(void);           /* actors within the viewport (Y-sorted)  */
-void render_radar(void);          /* scaled whole-level radar (HUD overlay) */
+void render_radar(void);
+/* 0 outside, -1 bezel or unknown space, 1 a valid map destination. */
+int render_radar_pick(int x, int y, int *tx, int *ty);          /* scaled whole-level radar (HUD overlay) */
 
 /*
  * render_radar_invalidate - mark the radar's cached plaque (bezel + explored
@@ -227,6 +244,32 @@ void render_set_portraits(const void *portraits, u8 count);
  */
 void render_set_icons(const void *icons, u8 count);
 void render_icon(int x, int y, u8 which);
+
+/* Text that draws into the chrome background as well as the back buffer, and
+ * does nothing at all on a tick where the string and colour have not changed.
+ * `w` is the slot width in pixels and `bgcol` what it sits on, so a changed
+ * string erases its own predecessor.  Use it for anything that holds still
+ * for more than a frame or two - labels, menu verbs, objective and log rows.
+ * Keyed internally on (x,y); see the note in renderer.c. */
+void render_text_baked(int x, int y, int w, u8 bgcol, const char *s, u8 col);
+
+#ifdef TARGET_HOST
+/* Per-tick draw census - see the BwPerf note in renderer.c.  render_perf_get
+ * fills SIX counters: glyphs, unaligned glyphs, glyph rows, chunky pixels,
+ * plane-byte read-modify-writes, and glyphs clipped by the screen edge.
+ * Host only; the Amiga build has neither. */
+void render_perf_reset(void);
+void render_perf_get(u32 *out6);
+/* Intersecting text boxes on the last composed static screen - two labels
+ * drawn on top of each other, which the edge counter above cannot see. */
+int  render_text_overlaps(void);
+/* Baked-text/portrait parity harness: with baking off every baked primitive
+ * draws live into the back buffer and leaves the chrome alone, which is the
+ * reference the cached path must reproduce exactly. */
+void render_bake_set_enabled(int on);
+u32  render_frame_size(void);
+const void *render_frame_ptr(void);
+#endif
 
 /*
  * render_set_game_fade - set the screen-transition fade for the 4-plane game
@@ -384,6 +427,27 @@ int render_bands_verify(void);
 int render_text_verify(void);
 
 /*
+ * render_dither_verify - host-only self-check that the byte-wise ordered dither
+ * is pixel-identical to the per-pixel reference across aligned/odd/clipped
+ * rects and solid (ca==cb) fills.  Returns mismatch count (0 = pass).
+ */
+int render_dither_verify(void);
+
+/*
+ * render_campaign_fast_verify - host-only self-check that the selection fast
+ * path (render_campaign_select) is pixel-identical to a full page repaint.
+ * Returns mismatch count (0 = pass).
+ */
+int render_campaign_fast_verify(void);
+
+/*
+ * render_rect_verify - host-only self-check that the BLITTER rect path is
+ * pixel-identical to the CPU one across word-aligned, odd-offset, narrow and
+ * full-width rects.  Returns mismatch count (0 = pass).
+ */
+int render_rect_verify(void);
+
+/*
  * render_objectives_verify - host-only self-check for the van's live objective
  * tracker: the status box is green when done, red when failed and hollow when
  * pending, hidden objectives are skipped, and the list stops at four rows.
@@ -455,6 +519,19 @@ int render_intro_verify(void);
  * mismatch count (0 = pass).
  */
 int render_transition_verify(void);
+#endif
+
+#ifdef BW_DIAG
+/*
+ * render_diag_mark / render_diag_count - instrumented-build overlay: stamp a
+ * phase marker byte / a 16-bit counter as fat pixel blocks into the bottom
+ * rows of both game buffers, via plain CPU pokes (no blitter, no waits).
+ * Reading the blocks off a frozen screen names the wedged phase.
+ */
+void render_diag_mark(u8 marker);
+void render_diag_count(u16 counter);
+void render_diag_kb(u8 code);
+void render_diag_intent(u8 bits);
 #endif
 
 #endif /* BW_RENDERER_H */

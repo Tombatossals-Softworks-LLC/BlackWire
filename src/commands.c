@@ -23,6 +23,7 @@
 #include "exfil.h"     /* carry the box out: pick up on SEARCH, deliver at exit */
 #include "sound.h"     /* noise as a designed system */
 #include "audio.h"
+#include "ui_van.h"  /* refusals go on the over-map ticker, where eyes are */
 
 /* Command execution phases stored in RookieState.cmd_phase. */
 #define PHASE_DELAY 0    /* hesitation / wind-up                              */
@@ -98,19 +99,86 @@ static Actor *adjacent_suspect(const Actor *r)
     return NULL;
 }
 
-/* The suspect with a clear line from the rookie, or NULL. */
-static Actor *photo_subject(const Actor *r)
+/* Prefer the selected face, then an outstanding photo, then anyone else.
+ * The camera monitor and the shutter use the same range and line of sight. */
+Actor *command_photo_subject(int tx, int ty, int *filed)
 {
-    u8 i;
+    Actor *r = actor_rookie(), *best = NULL;
+    Actor *seen = NULL;
+    int score = 0;
+    u8 i, j;
+    if (filed) *filed = 0;
+    if (r == NULL) return NULL;
     for (i = 0; i < MAX_ACTORS; ++i) {
         Actor *a = &g_game.actors[i];
-        if (a->type == ACTOR_SUSPECT && a->state != ST_DEAD &&
-            tilemap_los(r->tx, r->ty, a->tx, a->ty) &&
-            bw_dist2(r->tx, r->ty, a->tx, a->ty) <= 36) {
-            return a;
+        int rank = 1;
+        if (a->type != ACTOR_SUSPECT || a->state == ST_DEAD ||
+            bw_dist2(r->tx, r->ty, a->tx, a->ty) > 36 ||
+            !tilemap_los(r->tx, r->ty, a->tx, a->ty)) continue;
+        /* A second identical frame is not another piece of evidence. */
+        for (j = 0; j < g_game.hdr.evidence_count; ++j) {
+            const Evidence *e = &g_game.evidence[j];
+            if (e->type == EV_PHOTO && e->source_actor == a->id &&
+                e->collected == COLL_CAPTURED) break;
         }
+        if (j < g_game.hdr.evidence_count) {
+            seen = a;
+            continue;
+        }
+        if (a->tx == tx && a->ty == ty) return a;
+        for (j = 0; j < g_game.hdr.objective_count; ++j) {
+            Objective *o = &g_game.objectives[j];
+            if (o->type == OBJ_PHOTO && !o->state && o->param_a == a->id)
+                rank = (o->flags & OF_REQUIRED) ? 3 : 2;
+        }
+        if (rank > score) { score = rank; best = a; }
+    }
+    if (!best && filed && seen) {
+        *filed = 1;
+        return seen;
+    }
+    return best;
+}
+
+static Door *near_lock(const Actor *r)
+{
+    static const s8 dx[4] = { 0, 0, -1, 1 };
+    static const s8 dy[4] = { -1, 1, 0, 0 };
+    int i;
+    for (i = 0; i < 4; ++i) {
+        Door *d = door_at(r->tx + dx[i], r->ty + dy[i]);
+        if (d != NULL && d->state == DOOR_LOCKED) return d;
     }
     return NULL;
+}
+
+/* Skill buys time, never a false "empty" on the square with the key file. */
+static u16 search_duration(void)
+{
+    return (u16)(DUR_SEARCH + (128 - (int)g_game.rookie.search) / 5);
+}
+
+u8 command_progress(void)
+{
+    RookieState *rk = &g_game.rookie;
+    int total;
+    if (rk->cmd_phase != PHASE_RUN) return 0;
+    switch (rk->active_cmd) {
+        case CMD_SEARCH: {
+            Actor *r = actor_rookie();
+            Door *d = r ? near_lock(r) : NULL;
+            if (d != NULL) return (u8)((int)d->pick * 48 / 255);
+            total = search_duration();
+            break;
+        }
+        case CMD_PHOTO: total = DUR_PHOTO; break;
+        case CMD_PLANT_BUG: total = DUR_PLANT; break;
+        case CMD_SHADOW: total = DUR_SHADOW; break;
+        case CMD_INTERROGATE: total = DUR_INTERROGATE; break;
+        case CMD_ARREST: total = DUR_ARREST; break;
+        default: return 0;
+    }
+    return (u8)(BW_MIN((int)rk->cmd_timer, total) * 48 / total);
 }
 
 static void command_finish(void)
@@ -181,15 +249,15 @@ int command_available(u8 cmd)
         case CMD_PLANT_BUG: {
             Room *room = (r->room < MAX_ROOMS) ? &g_game.rooms[r->room] : NULL;
             return (g_game.rookie.flags & RKF_HASBUG) && room != NULL &&
-                   (room->flags & RF_OFFICE);
+                   (wire_channel_count() ? wire_can_plant(r->room) :
+                                           (room->flags & RF_OFFICE));
         }
         case CMD_PHOTO:
             return (g_game.rookie.flags & RKF_HASCAMERA) &&
-                   photo_subject(r) != NULL;
+                   command_photo_subject(g_game.sel_tx, g_game.sel_ty, NULL) != NULL;
 
         case CMD_SEARCH: {
-            MapCell *c = tilemap_cell(r->tx, r->ty);
-            return c != NULL && (c->flags & (TF_INTERACT | TF_EVIDENCE));
+            return near_lock(r) != NULL || evidence_at(r->tx, r->ty) != NULL;
         }
         case CMD_SHADOW:
             return shadow_target(r) != NULL;   /* a suspect within tail range */
@@ -204,6 +272,87 @@ int command_available(u8 cmd)
         default:
             return FALSE;
     }
+}
+
+/* The map itself is an action surface. Never act on unseen information. */
+u8 command_quick(int tx, int ty)
+{
+    Actor *r = actor_rookie();
+    MapCell *c = tilemap_cell(tx, ty);
+    if (r != NULL && c != NULL && c->fog == FOG_LIVE) {
+        Door *d = door_at(tx, ty);
+        Actor *a;
+        if (c->flags & TF_EXIT) return CMD_RETREAT;
+        if (d != NULL && d->state == DOOR_LOCKED &&
+            bw_dist2(r->tx, r->ty, tx, ty) == 1) return CMD_SEARCH;
+        if (r->tx == tx && r->ty == ty) {
+            if (command_available(CMD_SEARCH)) return CMD_SEARCH;
+            if (command_available(CMD_PLANT_BUG)) return CMD_PLANT_BUG;
+        }
+        a = command_photo_subject(tx, ty, NULL);
+        if (a != NULL && a->tx == tx && a->ty == ty) return CMD_PHOTO;
+    }
+    return CMD_MOVE;
+}
+
+/* Why this order cannot be given right now.  command_available() already
+ * knows precisely - no bug in the bag, not an office, nothing to search here,
+ * no suspect in reach, no camera, nobody to tail - and the player used to be
+ * told only "Not possible from here." for all six, so the rules of the game
+ * were unlearnable from play.  Returns NULL when the order IS available. */
+static const char *command_block_reason(u8 cmd)
+{
+    Actor *r = actor_rookie();
+    if (r == NULL || r->state == ST_DEAD) return "No agent on the floor.";
+    if (command_available(cmd)) return NULL;
+    switch (cmd) {
+        case CMD_PLANT_BUG: {
+            Room *room = (r->room < MAX_ROOMS) ? &g_game.rooms[r->room] : NULL;
+            if (!(g_game.rookie.flags & RKF_HASBUG))
+                return "He's out of bugs.";
+            if (wire_channel_count()) return "No bug site here.";
+            if (room == NULL || !(room->flags & RF_OFFICE))
+                return "Wrong room. A bug needs the office.";
+            return "He can't plant here.";
+        }
+        case CMD_PHOTO:
+            if (!(g_game.rookie.flags & RKF_HASCAMERA))
+                return "No camera on him.";
+            return "Nothing in frame worth shooting.";
+        case CMD_SEARCH:
+            return "Nothing to search on this tile.";
+        case CMD_SHADOW:
+            return "Nobody close enough to tail.";
+        case CMD_INTERROGATE:
+            return "Get him alongside the man first.";
+        case CMD_ARREST:
+            return "Nobody within reach to take.";
+        default:
+            return "Not possible from here.";
+    }
+}
+
+/* --- Getting there ------------------------------------------------------- *
+ * MOVE used to be a pure greedy beeline (actor_step_toward), which walks into
+ * the first wall between the agent and his target and then simply stops - the
+ * order stays active forever, the crosshair keeps breathing, and nothing is
+ * ever said.  On M01's warehouse that deadlocked from the spawn tile for half
+ * of the reachable map, including the office, the meet and the crate: the
+ * game's primary verb silently failed at the first thing a new player tries.
+ *
+ * The room-graph BFS to fix it (room_path_first) was written and unit-tested
+ * from the start and called from NOWHERE.  It is wired in now: cross-room
+ * targets walk to the DOORWAY into the next room on the route, one room at a
+ * time, and a walk that stops making progress gives up out loud. */
+static u16 s_move_stuck;          /* ticks since he last got CLOSER to the goal */
+static s32 s_move_bestd;         /* best squared distance reached so far      */
+
+void command_route_reset(void)
+{
+    Actor *r = actor_rookie();
+    if (r != NULL) { r->wp_from = ID_NONE; r->wp_next = ID_NONE; }
+    s_move_stuck = 0;
+    s_move_bestd = 0x7FFFFFFFL;
 }
 
 /* --- Issue --------------------------------------------------------------- */
@@ -225,26 +374,62 @@ void command_issue(u8 cmd, int tx, int ty)
         bw_log("Under fire. Taking direct control.");
         return;
     }
-    if (!command_available(cmd)) {
-        bw_log("Not possible from here.");
-        return;
+    {
+        const char *why = command_block_reason(cmd);
+        if (why != NULL) {
+            /* Say it where the player is looking.  A refusal is the game's
+             * main teaching moment, and it used to land only in the dim
+             * 4-row corner log while the prominent over-map ticker carried
+             * a mood bark instead. */
+            van_radio(why);
+            bw_log(why);
+            audio_sfx(SFX_UI_BACK);
+            return;
+        }
     }
 
-    /* Legality / sanity gate: a kill-box order is refused outright. */
-    if (rookie_order_is_suicidal(cmd, tx, ty)) {
-        sparrow_say(SP_REFUSE);
-        rk->disobey_cool = (u8)(2 * TICKS_PER_SEC);
-        return;
+    if (cmd == CMD_MOVE && tile_is_solid(tx, ty)) {
+        MapCell *c = tilemap_cell(tx, ty);
+        if (c != NULL && c->fog != FOG_UNSEEN) {
+            van_radio(door_blocks(tx, ty) ? "LOCKED. SEARCH BESIDE IT." : "WALL. PICK OPEN GROUND.");
+            audio_sfx(SFX_UI_BACK);
+            return;
+        }
     }
-
-    risk = command_risk(cmd, tx, ty);
+    /* A parked cursor should never make a local job look suicidal. */
+    {
+        int remote = cmd == CMD_MOVE || cmd == CMD_RETREAT || cmd == CMD_USE_ITEM;
+        int x = remote ? tx : r->tx;
+        int y = remote ? ty : r->ty;
+        risk = command_risk(cmd, x, y);
+        if (rookie_order_is_suicidal(cmd, x, y)) {
+            sparrow_say(SP_REFUSE);
+            van_radio("HE WON'T WALK INTO THAT.");
+            bw_log("He won't walk into that. Find another way.");
+            rk->disobey_cool = (u8)(2 * TICKS_PER_SEC);
+            return;
+        }
+    }
     roll = rookie_obedience_roll(cmd, risk);
     if (roll == 0) {
         sparrow_say(SP_REFUSE);
+        if (rk->flags & RKF_PANIC) {
+            /* rookie_obedience_roll refuses outright while he is panicking -
+             * so blaming TRUST here pointed the player at a lever that could
+             * not fix it.  Name what is actually wrong with him. */
+            van_radio("HE'S PANICKING. GIVE HIM A BEAT.");
+            bw_log("He's panicking - he can't hear an order. Let him settle.");
+        } else {
+            /* A nerve/trust failure, not a rule: worded so it reads as HIM
+             * balking, which is the thing trust is supposed to fix. */
+            van_radio("HE'S BALKING. TRUST IS THIN.");
+            bw_log("He's balking. Trust is thin right now.");
+        }
         return;
     }
 
     /* Accepted (obey) or delayed (hesitate). */
+    command_route_reset();          /* a new order re-plans from scratch */
     rk->active_cmd = cmd;
     r->target_tx = (u8)tx;
     r->target_ty = (u8)ty;
@@ -254,6 +439,7 @@ void command_issue(u8 cmd, int tx, int ty)
     vanheat_add(VANHEAT_ORDER);     /* every order is a transmission */
     if (cmd != CMD_HIDE) {
         rk->flags &= ~RKF_HIDDEN;              /* breaking cover to act */
+        if (r->state == ST_HIDDEN) actor_set_state(r, ST_IDLE);
     }
 
     if (roll == 1) {
@@ -273,6 +459,34 @@ void command_issue(u8 cmd, int tx, int ty)
 }
 
 /* --- Execute ------------------------------------------------------------- */
+
+/* One stride of a MOVE/RETREAT, routed through the room graph, with a
+ * no-progress timeout so a walk that cannot get there says so instead of
+ * hanging the order forever.  Returns TRUE when a tile was actually entered
+ * (the caller emits a footfall per STEP, not per tick). */
+static int move_step(Actor *r)
+{
+    /* PROGRESS means getting CLOSER, not merely moving.  This used to reset on
+     * any tile change, which made it blind to the one failure that matters: a
+     * walker shuttling between two tiles forever still "moves" every stride. */
+    {
+        s32 d = bw_dist2(r->tx, r->ty, r->target_tx, r->target_ty);
+        if (d < s_move_bestd) {
+            s_move_bestd = d;
+            s_move_stuck = 0;
+        } else {
+            s_move_stuck++;
+        }
+    }
+    if (s_move_stuck > (u16)(8 * TICKS_PER_SEC)) {
+        van_radio("NO WAY THROUGH FROM HERE.");
+        bw_log("He can't get through. Pick another way.");
+        command_finish();
+        command_route_reset();
+        return FALSE;
+    }
+    return actor_walk_toward(r, r->target_tx, r->target_ty);
+}
 
 void command_step(void)
 {
@@ -300,18 +514,16 @@ void command_step(void)
                 if (rk->active_cmd == CMD_RETREAT) {
                     MapCell *c = tilemap_cell(r->tx, r->ty);
                     if (c != NULL && (c->flags & TF_EXIT)) {
-                        exfil_try_deliver();      /* the box goes out with him */
-                        objective_complete(OBJ_EXTRACT, g_game.rookie_id);
-                        bw_log("Rookie is out. Good work.");
+                        exfil_request();
                     }
                 }
                 command_finish();
-            } else if ((rk->flags & (RKF_INJURED | RKF_CARRYING)) &&
-                       (g_game.mission_clock & 1)) {
-                /* A wounded agent limps, and a loaded one hauls: half speed. */
-            } else {
-                actor_step_toward(r, r->target_tx, r->target_ty);
-                /* A footstep barely carries - only a guard almost on top of him
+            } else if (move_step(r)) {
+                /* A stride actually landed this tick (the pace gate holds him
+                 * to one tile per actor_step_period) - so the noise a footfall
+                 * makes is emitted per STEP, not per tick.
+                 *
+                 * A footstep barely carries - only a guard almost on top of him
                  * hears it (and not while he's tucked in cover). */
                 if (!(rk->flags & RKF_HIDDEN)) {
                     sound_emit(r->tx, r->ty, SND_FOOTSTEP);
@@ -345,7 +557,7 @@ void command_step(void)
             {
                 s32 d2 = bw_dist2(r->tx, r->ty, sus->tx, sus->ty);
                 if (d2 > 6) {                   /* keep ~2 tiles back: close up */
-                    actor_step_toward(r, sus->tx, sus->ty);
+                    actor_walk_toward(r, sus->tx, sus->ty);
                 } else if (d2 < 2) {
                     bw_log("Too close - ease off before he makes you.");
                 }
@@ -377,55 +589,37 @@ void command_step(void)
         }
 
         case CMD_SEARCH:
-            /* A locked door adjacent to the agent is picked instead of a
-             * search: work it tick by tick (noisy, slower the greener he is),
-             * and finish the moment it springs. */
-            {
-                static const s8 dx4[4] = { 0, 0, -1, 1 };
-                static const s8 dy4[4] = { -1, 1, 0, 0 };
-                int k;
-                for (k = 0; k < 4; ++k) {
-                    if (door_blocks(r->tx + dx4[k], r->ty + dy4[k]) &&
-                        door_at(r->tx + dx4[k], r->ty + dy4[k])->state == DOOR_LOCKED) {
-                        if (door_pick_step(r->tx + dx4[k], r->ty + dy4[k],
-                                           rk->search)) {
-                            bw_log("The lock gives. Door's open.");
-                            command_finish();
-                        }
-                        return;                 /* still working (or just done) */
-                    }
+        {
+            Door *d = near_lock(r);
+            Evidence *ev;
+            if (d != NULL) {
+                Door *aim = door_at(r->target_tx, r->target_ty);
+                if (aim && aim->state == DOOR_LOCKED &&
+                    bw_dist2(r->tx, r->ty, aim->tx, aim->ty) == 1) d = aim;
+                if (door_pick_step(d->tx, d->ty, rk->search)) {
+                    bw_log("The lock gives. Door's open.");
+                    command_finish();
                 }
+                return;
             }
-            if (rk->cmd_timer < DUR_SEARCH) {
-                rk->cmd_timer++;
-                break;
-            }
-            {
-                MapCell *c = tilemap_cell(r->tx, r->ty);
-                if (c != NULL && (c->flags & TF_EVIDENCE) &&
-                    bw_chance(g_game.rookie.search)) {
-                    if (exfil_try_pickup()) {
-                        /* A carry-out object: hoisted, not bagged (exfil.c). */
-                        audio_sfx(SFX_EVIDENCE_FOUND);
-                    } else {
-                        Evidence *ev = evidence_find_in_room(r->room);
-                        u8 chain = (u8)!tile_is_watched(r->tx, r->ty);
-                        if (ev != NULL) {
-                            evidence_capture(ev->type, ID_NONE, r->room, chain);
-                            objective_complete(OBJ_COLLECT, ev->evidence_id);
-                        }
-                        if (chain) {
-                            rookie_add_trust(3);   /* a clean lift builds trust */
-                        }
-                        audio_sfx(SFX_EVIDENCE_FOUND);
-                        sparrow_say(SP_CAPTURE);
-                    }
-                } else {
-                    bw_log("Nothing here worth the risk.");
-                }
+            if (++rk->cmd_timer < search_duration()) break;
+            ev = evidence_at(r->tx, r->ty);
+            if (ev == NULL) {
+                bw_log("Nothing left here.");
+            } else if (ev->type == EV_REEL) {
+                if (exfil_try_pickup()) audio_sfx(SFX_EVIDENCE_FOUND);
+            } else {
+                u8 chain = (u8)!tile_is_watched(r->tx, r->ty);
+                evidence_take(ev, ID_NONE, chain);
+                evidence_clear_tile(r->tx, r->ty);
+                objective_complete(OBJ_COLLECT, ev->evidence_id);
+                if (ev->chain_valid) rookie_add_trust(3);
+                audio_sfx(SFX_EVIDENCE_FOUND);
+                sparrow_say(SP_CAPTURE);
             }
             command_finish();
             break;
+        }
 
         case CMD_PLANT_BUG:
             if (rk->cmd_timer < DUR_PLANT) {
@@ -458,10 +652,14 @@ void command_step(void)
                 break;
             }
             {
-                Actor *subj = photo_subject(r);
+                Actor *subj = command_photo_subject(r->target_tx, r->target_ty, NULL);
                 if (subj != NULL) {
                     u8 chain = (u8)!tile_is_watched(r->tx, r->ty);
-                    evidence_capture(EV_PHOTO, subj->id, subj->room, chain);
+                    if (!evidence_capture(EV_PHOTO, subj->id, subj->room, chain)) {
+                        bw_log("No space left for a shot.");
+                        command_finish();
+                        break;
+                    }
                     objective_complete(OBJ_PHOTO, subj->id);
                     if (chain) {
                         rookie_add_trust(3);
@@ -573,6 +771,7 @@ void action_step(const InputIntent *in)
     if (rk == NULL || rk->state == ST_DEAD) {
         return;
     }
+    actors_motion_tick();      /* step timers + sub-tile easing, as in the van */
 
     /* Direct 8-way movement, one tile per tick, respecting collision.  The
      * mouse steers here too (mdx/mdy) - driving the agent is pointing work,
@@ -580,11 +779,11 @@ void action_step(const InputIntent *in)
     if (in != NULL && (in->dx || in->dy || in->mdx || in->mdy)) {
         int nx = rk->tx + (in->dx ? in->dx : in->mdx);
         int ny = rk->ty + (in->dy ? in->dy : in->mdy);
-        if (!tile_is_solid(nx, ny)) {
-            rk->tx = (u8)nx;
-            rk->ty = (u8)ny;
-            rk->room = room_at(nx, ny);
-            actor_face(rk, nx, ny);
+        actor_face(rk, nx, ny);                 /* he turns the instant you push */
+        /* Paced like every other stride (actor_try_step gates on the step
+         * timer): held direction walks him at a run, it does not fling him a
+         * tile per tick. */
+        if (actor_try_step(rk, nx, ny)) {
             r->flags &= ~RKF_HIDDEN;            /* moving breaks cover */
             if (rk->state == ST_HIDDEN) {
                 actor_set_state(rk, ST_IDLE);
@@ -597,9 +796,7 @@ void action_step(const InputIntent *in)
     if (in != NULL && in->confirm) {
         MapCell *c = tilemap_cell(rk->tx, rk->ty);
         if (c != NULL && (c->flags & TF_EXIT)) {
-            objective_complete(OBJ_EXTRACT, g_game.rookie_id);
-            audio_sfx(SFX_DOOR_OPEN);
-            bw_log("Rookie hits the stairwell. He's out.");
+            exfil_request();
         } else if (rookie_dive_to_cover()) {
             bw_log("Rookie throws himself into cover.");
         }
@@ -612,6 +809,13 @@ void action_step(const InputIntent *in)
     escort_step();           /* the rescue runs during direct control too */
     camera_step();           /* cameras watch under direct control too */
     alarm_step();
+    /* These ran in the van and NOT here, so a chase froze the wedge timers,
+     * the tape economy and the van's heat: ducking into direct control was a
+     * way to stop the clock on systems that are supposed to be relentless. */
+    door_step();
+    wire_step();
+    vanheat_step();
+    ai_rookie_step();
     evidence_recompute_chain();
     mission_step();
 

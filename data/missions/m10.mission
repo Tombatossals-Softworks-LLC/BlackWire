@@ -14,10 +14,12 @@
 
 MISSION_ID:  M10_QUIET_ROOMS
 TITLE:       The Quiet Rooms
+INTEL_1:     SLOAN WANTED THE REEL BURIED.
+INTEL_2:     GET VALE TO TELL YOU WHY.
 MAP:         m10_quietrooms
-TILESET:     office_a
+TILESET:     rooms
 MOD:         bw_tension_01
-TIME_LIMIT:  720            # 12:00 - the last long night
+TIME_LIMIT:  360            # 6:00 - was 720 with the last beat at 210s
 WARRANT_SECONDS: 240        # Carini's warrant: 4:00 of legality
 TAPE_SECONDS: 180           # 3:00 - four channels, one reel
 SEED:        0x10FA
@@ -48,10 +50,10 @@ ROUTES:
 # The whole case is one sentence.  Everything else is optional - and every
 # optional beat is a way to break the procedural-perfection the warrant needs.
 OBJECTIVES:
-  - RECORD      vale_sentence  required     # one sentence in Vale's voice
-  - EXTRACT     rookie_agent   required
-  - PHOTO       suspect_vale   optional     # Vale in the frame (inside the warrant)
-  - AVOID_ALARM perfect        optional     # procedurally perfect: no incident
+  - RECORD      vale_sentence  required "C1 VALE'S VOICE"     # one sentence in Vale's voice
+  - EXTRACT     rookie_agent   required "EXIT QUIET ROOM"
+  - PHOTO       suspect_vale   optional "PHOTO VALE"     # Vale in the frame (inside the warrant)
+  - AVOID_ALARM perfect        optional "LEAVE NO TRACE"     # procedurally perfect: no incident
 
 # --- Fail conditions --------------------------------------------------------
 FAIL_CONDITIONS:
@@ -87,15 +89,20 @@ CHANNELS:
 WIRE:
   - 40..55   ch_core   quality 200 text "SECURITY: FLOOR'S SEALED. THEY'RE IN."
   - 120..160 ch_quiet  quality 170 elem vale_sentence text "VALE: ASK YOUR BOSS ABOUT THE ~CICERO~." alt "MERIDIAN"
-  - 180..200 ch_suite  quality 200 elem suite_line  text "CROFT: COUNSEL SENDS HIS REGARDS."
+  - 180..200 ch_suite  quality 200 elem suite_line  text "CROFT: SLOAN WAS HERE IN SIXTY-EIGHT."
   - 210..230 ch_office quality 200 elem office_line text "VALE: NOBODY LISTENING GETS TO KEEP IT."
+  - 255..275 ch_core   quality 190 text "SECURITY: ALL CLEAR. OPEN THE FLOOR."
 
 # --- Events -----------------------------------------------------------------
 EVENTS:
-  - at 30s:                           radio "Carini's warrant: four minutes of legal. Four channels, a sweep coming. All of it."
-  - at 100s:                          radio "That's Vale. One sentence in his voice is the whole case. Be on it."
+  - at 20s:                           radio "Four minutes on Carini's warrant. Four wires. One sweep."
+  - at 70s:                           radio "Floor's sealed. You're locked in with them."
+  - at 95s:                           radio "Vale. One sentence in his voice is all we need."
+  - at 145s:                          radio "Cicero. Twenty years and he finally said it out loud."
   - at 175s:                          sweep room_suite 30
-  - if alarm > 60:                    radio "An incident and Vale's counsel unravels the warrant. Perfect or nothing."
+  - at 235s:                          radio "Look at the date on the reel. Sloan was a beat cop then."
+  - at 280s:                          radio "That's everything this building will ever say. Take it and go."
+  - if alarm > 60:                    radio "One incident and Vale's lawyer tears up the warrant."
 
 # --- Radio / dialogue bank --------------------------------------------------
 DIALOGUE:
@@ -110,6 +117,6 @@ TUNING:
   rookie_stats:        nerve 190 obedience 170 instinct 190 stealth 180 search 170 street_sense 180 trust 200
   civ_harm_threshold:  0          # procedurally perfect or nothing
   intended_route:      "core -> corridor (walk, don't work) -> quiet room (Vale's sentence, inside the warrant, off-camera) -> juggle the sweep -> X, spotless"
-  par_time:            420s
+  par_time:            260s
 
 END

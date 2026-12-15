@@ -25,8 +25,8 @@ void input_init(void);
 void input_shutdown(void);
 
 /*
- * input_sample - latch raw device state and compute press edges.  Called from
- * the VBlank IRQ at 50 Hz (interrupt-safe: no allocation, no OS calls).
+ * input_sample - latch raw device state and compute press edges.  Called once
+ * per display frame. VBlank supplies the button edge latches.
  */
 void input_sample(void);
 
@@ -44,22 +44,17 @@ void input_resolve(InputIntent *out);
 void input_inject(const InputIntent *in);
 
 #ifdef TARGET_AMIGA
-/*
- * input_os_reclaim / input_os_release - hand the CIA-A/PORTS interrupt back to
- * the OS for the duration of a disk access, then re-take the keyboard.  The
- * game's keyboard takeover masks PORTS, which also deadlocks floppy Open() -
- * so every disk read/write is bracketed by these.  Amiga only.
- */
-void input_os_reclaim(void);
-void input_os_release(void);
+/* Keep a key pressed during a floppy read from skipping the next screen. */
+void input_disk_busy(int busy);
+#endif
 
 /*
  * input_pointer_x/y - the on-screen pointer position in pixels (0..319 /
  * 0..255), accumulated 1:1 from the mouse counters.  Drives the hardware-
- * sprite pointer (renderer render_pointer_update).  Host: centre-screen.
+ * sprite pointer and the menus' hover selection (both targets; the host
+ * build parks it centre-screen).
  */
 int input_pointer_x(void);
 int input_pointer_y(void);
-#endif
 
 #endif /* BW_INPUT_H */

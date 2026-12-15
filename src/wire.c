@@ -27,6 +27,7 @@ static u8  s_warned_low;      /* one-shot "one minute" warning               */
 static u8  s_warned_out;      /* one-shot "15 seconds" warning               */
 static u8  s_sweep_room = ID_NONE;   /* the room a bug sweep is checking      */
 static u16 s_sweep_ticks;            /* ticks left before the sweep resolves  */
+static u16 s_sweep_grace;
 static u8  s_sweep_seen;             /* bitmask: channels caught hot mid-sweep */
 
 /* --- Small helpers --------------------------------------------------------- */
@@ -134,7 +135,7 @@ int wire_load(const u8 *p, u32 len)
         /* Authored decoy candidates for the Bench (n_alts, {len, chars}*). */
         if (off >= len) return FALSE;
         ln->n_alts = p[off++];
-        if (ln->n_alts > WIRE_MAX_ALTS) ln->n_alts = WIRE_MAX_ALTS;
+        if (ln->n_alts > WIRE_MAX_ALTS) return FALSE;
         for (j = 0; j < ln->n_alts; ++j) {
             u8 alen, k;
             if (off >= len) return FALSE;
@@ -146,7 +147,7 @@ int wire_load(const u8 *p, u32 len)
             ln->alt[j][k < WIRE_ALT_MAX ? k : WIRE_ALT_MAX] = 0;
             off += alen;
         }
-        if (ln->chan >= MAX_WIRE_CHANNELS) ln->chan = 0;
+        if (ln->chan >= nch || ln->t_end <= ln->t_start) return FALSE;
         ln->captured = ln->expired = ln->noted = 0;
         ln->rec_ticks = 0;
     }
@@ -198,10 +199,7 @@ static void wire_capture(WireLine *ln)
     if (ev != NULL) {
         ev->tags &= (u16)~ETAG_LOCKED;
         ev->source_room = ch->room;
-        ev->chain_valid = ch->chain;
-        ev->collected = COLL_CAPTURED;
-        ev->collected_tick_hi = (u8)(g_game.mission_clock >> 8);
-        ev->collected_tick_lo = (u8)(g_game.mission_clock & 0xFF);
+        evidence_take(ev, ID_NONE, ch->chain);
         if (ln->flags & WLF_MARKED) {
             /* A marked moment goes to the case board annotated: firmer. */
             ev->reliability = (u8)BW_MIN(255, (int)ev->reliability + 20);
@@ -341,6 +339,7 @@ void wire_step(void)
 {
     u16 now;
     u8 i;
+    int rolling = s_recording && s_tape_ticks > 0;
 
     if (s_chan_count == 0) {
         return;
@@ -348,7 +347,8 @@ void wire_step(void)
     wire_update_body();               /* body wires live or die by the relay */
     if (s_sweep_ticks > 0) {          /* a bug sweep is counting down */
         u8 c;
-        for (c = 0; c < s_chan_count; ++c) {
+        if (s_sweep_grace) s_sweep_grace--;
+        else for (c = 0; c < s_chan_count; ++c) {
             if (chan_room(&s_chan[c]) == s_sweep_room && chan_hot(&s_chan[c])) {
                 s_sweep_seen |= (u8)(1u << c);   /* caught carrying this tick */
             }
@@ -389,13 +389,15 @@ void wire_step(void)
         int on_air = live && now >= ln->t_start && now < ln->t_end;
 
         if (on_air) {
+            if (!ln->noted) {
+                audio_sfx(SFX_CARRIER);
+                if (ln->chan == s_monitored) ln->noted = 1;
+            }
             if (ln->chan == s_monitored) {
-                if (s_recording && s_tape_ticks > 0) {
+                if (rolling) {
                     ln->rec_ticks++;
                     if (!ln->captured && ln->elem != ID_NONE) {
-                        u16 dur = (u16)((ln->t_end - ln->t_start) * TICKS_PER_SEC);
-                        /* 60% of the line on tape = a usable capture. */
-                        if ((u32)ln->rec_ticks * 5u >= (u32)dur * 3u) {
+                        if (ln->rec_ticks >= wire_goal(ln)) {
                             wire_capture(ln);
                         }
                     }
@@ -416,19 +418,27 @@ void wire_step(void)
     }
 }
 
-int wire_channel_arm_room(u8 room, u8 chain)
+static WireChannel *free_bug(u8 room)
 {
     u8 i;
     for (i = 0; i < s_chan_count; ++i) {
         WireChannel *ch = &s_chan[i];
-        if (ch->room == room && ch->state == WS_DEAD) {
-            ch->state = WS_LIVE;
-            ch->chain = chain;
-            log_chan("CH-\x01 LIVE.", i);
-            return TRUE;
-        }
+        if (ch->kind == WK_BUG && ch->room == room &&
+            ch->state == WS_DEAD && !ch->burned) return ch;
     }
-    return FALSE;
+    return NULL;
+}
+
+int wire_can_plant(u8 room) { return free_bug(room) != NULL; }
+
+int wire_channel_arm_room(u8 room, u8 chain)
+{
+    WireChannel *ch = free_bug(room);
+    if (ch == NULL) return FALSE;
+    ch->state = WS_LIVE;
+    ch->chain = chain;
+    log_chan("CH-\x01 LIVE.", (u8)(ch - s_chan));
+    return TRUE;
 }
 
 /* --- Player controls -------------------------------------------------------- */
@@ -453,7 +463,7 @@ void wire_toggle_rec(void)
         return;
     }
     s_recording = (u8)!s_recording;
-    audio_sfx(SFX_RADIO_CLICK);
+    audio_sfx(s_recording ? SFX_ROLL : SFX_STOP);
     bw_log(s_recording ? "REC ON. TAPE ROLLING." : "REC OFF.");
 }
 
@@ -480,6 +490,10 @@ void wire_sweep_begin(u8 room, u16 secs)
     }
     s_sweep_room = room;
     s_sweep_ticks = (u16)(secs * TICKS_PER_SEC);
+    /* Let the operator react to a long pass. The announced duration
+     * includes the approach. Short scripted pulses are immediate. */
+    s_sweep_grace = (u16)(secs >= 8 ? 4 * TICKS_PER_SEC : 0);
+    audio_sfx(SFX_SWEEP);
     s_sweep_seen = 0;
     bw_radio("SWEEP TEAM IN. GO DARK OR LOSE IT.");
 }
@@ -491,7 +505,7 @@ int wire_sweep_active(void)
 
 u16 wire_sweep_secs(void)
 {
-    return (u16)(s_sweep_ticks / TICKS_PER_SEC);
+    return (u16)((s_sweep_ticks + TICKS_PER_SEC - 1) / TICKS_PER_SEC);
 }
 
 void wire_mark(void)
@@ -508,6 +522,12 @@ void wire_mark(void)
     }
     for (i = 0; i < s_line_count; ++i) {
         if (&s_line[i] == cur) {
+            if (cur->flags & WLF_MARKED) return;
+            if (cur->captured) {
+                Evidence *ev = evidence_get(cur->elem);
+                if (ev != NULL) ev->reliability =
+                    (u8)BW_MIN(255, (int)ev->reliability + 20);
+            }
             s_line[i].flags |= WLF_MARKED;
             audio_sfx(SFX_UI_SELECT);
             bw_log("PRIORITY MARK LOGGED.");
@@ -533,7 +553,7 @@ u16 wire_tape_total(void)    { return s_tape_total; }
 
 u16 wire_tape_left(void)
 {
-    return (u16)(s_tape_ticks / TICKS_PER_SEC);
+    return (u16)((s_tape_ticks + TICKS_PER_SEC - 1) / TICKS_PER_SEC);
 }
 
 const WireChannel *wire_channel(u8 idx)
@@ -555,6 +575,53 @@ WireLine *wire_line(u8 idx)
 u8 wire_line_count(void)
 {
     return s_line_count;
+}
+
+const WireLine *wire_next_required(void)
+{
+    const WireLine *next = NULL;
+    u8 i, j;
+    for (i = 0; i < s_line_count; ++i) {
+        const WireLine *ln = &s_line[i];
+        if (ln->elem == ID_NONE || ln->expired || ln->captured ||
+            (next && next->t_start <= ln->t_start)) continue;
+        for (j = 0; j < g_game.hdr.objective_count; ++j) {
+            const Objective *o = &g_game.objectives[j];
+            if (o->type == OBJ_RECORD && o->param_a == ln->elem &&
+                !o->state && (o->flags & OF_REQUIRED) && !(o->flags & OF_HIDDEN)) {
+                next = ln;
+                break;
+            }
+        }
+    }
+    return next;
+}
+
+u16 wire_goal(const WireLine *ln)
+{
+    return (u16)((ln->t_end - ln->t_start) * (TICKS_PER_SEC * 3 / 5));
+}
+
+u8 wire_swept(void)
+{
+    u8 i;
+    if (wire_sweep_active()) {
+        for (i = 0; i < s_chan_count; ++i)
+            if (chan_room(&s_chan[i]) == s_sweep_room) return i;
+    }
+    return ID_NONE;
+}
+
+u8 wire_traffic(void)
+{
+    u16 now = (u16)(g_game.mission_clock / TICKS_PER_SEC);
+    u8 i, mask = 0;
+    for (i = 0; i < s_line_count; ++i) {
+        WireLine *ln = &s_line[i];
+        if (now >= ln->t_start && now < ln->t_end && chan_hot(&s_chan[ln->chan]))
+            mask |= (u8)(1u << ln->chan);
+    }
+    return mask;
 }
 
 const WireLine *wire_active_line(void)

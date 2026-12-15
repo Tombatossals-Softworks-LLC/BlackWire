@@ -156,7 +156,7 @@ static void guard_patrol(Actor *a)
         a->wait = WAYPOINT_PAUSE;
         return;
     }
-    actor_step_toward(a, wp->tx, wp->ty);
+    actor_walk_toward(a, wp->tx, wp->ty);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -215,7 +215,7 @@ void ai_guard_step(Actor *a)
             /* Multi-point sweep: walk to the point, look around, then advance
              * to a neighbouring room before giving up (TDD section 10.3). */
             if (a->tx != a->target_tx || a->ty != a->target_ty) {
-                actor_step_toward(a, a->target_tx, a->target_ty);
+                actor_walk_toward(a, a->target_tx, a->target_ty);
             } else {
                 a->wait++;
                 if ((a->wait & 7) == 0) {
@@ -284,7 +284,7 @@ void ai_guard_step(Actor *a)
                     break;                         /* holding at gunpoint, not closing */
                 }
             }
-            actor_step_toward(a, a->target_tx, a->target_ty);
+            actor_walk_toward(a, a->target_tx, a->target_ty);
             /* Hands on: an unhidden agent at point-blank range is taken down,
              * so a chase has a terminal state (mission_step turns the dead
              * rookie into RESULT_FAIL / FAIL_AGENT_DOWN). */
@@ -337,7 +337,7 @@ void ai_suspect_step(Actor *a)
         /* Reaching the anchor spoils the room's evidence; reaching a phone
          * room wipes financial records. */
         evidence_spoil_at(a->tx, a->ty);
-        actor_step_toward(a, a->target_tx, a->target_ty);
+        actor_walk_toward(a, a->target_tx, a->target_ty);
         /* STUB M4: route to RF_HAS_PHONE room, then mark records wiped. */
     }
 }
@@ -385,7 +385,7 @@ void ai_civilian_step(Actor *a)
         bw_log("Dock worker is panicking.");
     }
     if (a->state == ST_FLEEING) {
-        actor_step_toward(a, a->target_tx, a->target_ty);
+        actor_walk_toward(a, a->target_tx, a->target_ty);
     } else if (a->route < MAX_ROUTES) {
         guard_patrol(a);                       /* wander a benign route */
     }
@@ -404,7 +404,7 @@ void ai_corruptcop_step(Actor *a)
         a->target_tx = rk->tx;
         a->target_ty = rk->ty;
         actor_set_state(a, ST_CHASING);
-        actor_step_toward(a, a->target_tx, a->target_ty);
+        actor_walk_toward(a, a->target_tx, a->target_ty);
         /* Cornering the rookie ends the run (same terminal rule as guards). */
         if (!(g_game.rookie.flags & RKF_HIDDEN) &&
             bw_dist2(a->tx, a->ty, rk->tx, rk->ty) <= 1) {

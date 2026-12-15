@@ -63,7 +63,7 @@ const char *van_log_line(u8 row);
 void van_radio(const char *line);
 
 /*
- * van_ticker_step - advance the ticker one animation step (called per render
+ * van_ticker_step - advance the ticker one animation step (called per logic
  * frame).  Exposed so the host self-test can drive the typing determinist-
  * ically.
  */
@@ -73,5 +73,13 @@ void van_ticker_step(void);
  * van_ticker_line - the currently visible (typed) prefix, or "" when idle.
  */
 const char *van_ticker_line(void);
+
+/*
+ * van_wrap_take - how many characters of 's' fit in 'width', broken on a word
+ * boundary where one exists.  '*skip' receives how far to advance afterwards
+ * (the take plus a consumed break space).  Shared by the event log and the
+ * radio ticker so neither ever truncates a sentence mid-word.
+ */
+u8 van_wrap_take(const char *s, u8 width, u8 *skip);
 
 #endif /* BW_UI_VAN_H */

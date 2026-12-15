@@ -188,6 +188,10 @@ def draw():
     fb.ring(cxr, cyr, 10, 12, BROWN)
     fb.ring(cxr, cyr, 11, 12, HDR_DK)
 
+    # The typed insert has a continuous dark stock, free of the watermark.
+    fb.rect(X + 6, 91, FW - 12, 127, SLATE)
+    fb.rect(X + 6, 134, FW - 12, 1, BEVEL)
+    fb.rect(X + 6, 217, FW - 12, 1, BEVEL)
     # --- a red wax seal, bottom-right corner --------------------------------
     sx, sy = X + FW - 22, H - 52
     fb.disc(sx, sy, 9, HDR_DK)
